@@ -181,17 +181,18 @@ pub fn provider_from_parts(
         )),
         "glm" => {
             let thinking = crate::provider::glm::resolve_thinking(glm_thinking)?;
-            Ok(crate::provider::Selected::Glm(
-                crate::provider::glm::Glm::new_with_timeout(
-                    model.to_string(),
-                    key,
-                    &base,
-                    effort,
-                    max_output_tokens,
-                    thinking,
-                    provider_timeout_seconds,
-                )?,
-            ))
+            let volatile = crate::provider::glm::resolve_volatile_placement()?;
+            let mut glm = crate::provider::glm::Glm::new_with_timeout(
+                model.to_string(),
+                key,
+                &base,
+                effort,
+                max_output_tokens,
+                thinking,
+                provider_timeout_seconds,
+            )?;
+            glm.set_volatile_placement(volatile);
+            Ok(crate::provider::Selected::Glm(glm))
         }
         _ => anyhow::bail!("unsupported provider"),
     }

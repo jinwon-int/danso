@@ -36,6 +36,39 @@ fn parse_thinking(value: &str) -> Result<bool> {
     Ok(value == "enabled")
 }
 
+/// Where the volatile half of the system split goes (issue #217, the
+/// prompt-cache precondition in `docs/staged-context.md`). `Head` is today's
+/// rendering: one leading system message `stable + "\n" + volatile`. Because
+/// the volatile part carries `remaining=N`, the cached prefix ends inside that
+/// leading message and history is never a cache hit (measured on 14,584 GLM
+/// requests: 0.4% of large requests reused history). `Tail` keeps only the
+/// stable part in front and sends the volatile guidance as one trailing system
+/// message after the history, so the history prefix stays byte-identical
+/// between requests of a run. Default `Head` until an A/B adopts `Tail`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VolatilePlacement {
+    #[default]
+    Head,
+    Tail,
+}
+
+/// Resolve the placement from `DANSO_GLM_VOLATILE` (head|tail; unset or empty
+/// means head). Anything else is a configuration error, never a silent default.
+pub fn resolve_volatile_placement() -> Result<VolatilePlacement> {
+    match std::env::var_os("DANSO_GLM_VOLATILE") {
+        None => Ok(VolatilePlacement::Head),
+        Some(raw) => parse_volatile_placement(raw.to_string_lossy().trim()),
+    }
+}
+
+fn parse_volatile_placement(value: &str) -> Result<VolatilePlacement> {
+    match value {
+        "" | "head" => Ok(VolatilePlacement::Head),
+        "tail" => Ok(VolatilePlacement::Tail),
+        _ => bail!("DANSO_GLM_VOLATILE must be head or tail"),
+    }
+}
+
 /// Resolve the GLM base URL (issue #70 B): an explicit `DANSO_GLM_BASE_URL`
 /// wins, but when an endpoint preset is also selected and the two disagree
 /// the configuration is ambiguous and fails closed. Unambiguous presets map
@@ -76,6 +109,7 @@ pub struct Glm {
     max_output_tokens: u32,
     thinking: bool,
     request_budget_bytes: usize,
+    volatile: VolatilePlacement,
 }
 impl Glm {
     pub fn new(model: String, key: String, base: &str, effort: Option<String>) -> Result<Self> {
@@ -115,15 +149,32 @@ impl Glm {
             max_output_tokens,
             thinking,
             request_budget_bytes,
+            volatile: VolatilePlacement::Head,
         })
     }
     /// Bounded wire-retry budget (issue #67 B); 0 disables.
     pub fn set_retries(&mut self, retries: u32) {
         self.http.set_retries(retries);
     }
+    /// Volatile guidance placement (issue #217); default head.
+    pub fn set_volatile_placement(&mut self, placement: VolatilePlacement) {
+        self.volatile = placement;
+    }
     fn body(&self, request: &ModelRequest<'_>) -> Result<Value> {
-        let mut messages = vec![json!({"role":"system","content":request.system.joined()})];
+        let tail = self.volatile == VolatilePlacement::Tail && !request.system.volatile.is_empty();
+        let lead = if tail {
+            request.system.stable.to_string()
+        } else {
+            request.system.joined()
+        };
+        let mut messages = vec![];
+        if !(tail && lead.is_empty()) {
+            messages.push(json!({"role":"system","content":lead}));
+        }
         messages.extend(history(request.messages)?);
+        if tail {
+            messages.push(json!({"role":"system","content":request.system.volatile}));
+        }
         let tools: Vec<Value> = request
             .tools
             .iter()
@@ -530,5 +581,131 @@ mod tests {
         assert_eq!(build(false)["thinking"]["type"], json!("disabled"));
         assert_eq!(build(false)["thinking"]["clear_thinking"], json!(false));
         assert_eq!(build(false)["max_tokens"], json!(4096));
+    }
+
+    #[test]
+    fn volatile_placement_resolution_is_head_unless_tail() {
+        // SAFETY(unsafe): this test binary's only reader/writer of
+        // DANSO_GLM_VOLATILE; single test owns the process-global variable.
+        unsafe { std::env::remove_var("DANSO_GLM_VOLATILE") };
+        assert_eq!(
+            resolve_volatile_placement().unwrap(),
+            VolatilePlacement::Head
+        );
+        for (raw, want) in [
+            ("", VolatilePlacement::Head),
+            ("head", VolatilePlacement::Head),
+            (" tail ", VolatilePlacement::Tail),
+        ] {
+            unsafe { std::env::set_var("DANSO_GLM_VOLATILE", raw) };
+            assert_eq!(resolve_volatile_placement().unwrap(), want, "{raw:?}");
+        }
+        unsafe { std::env::set_var("DANSO_GLM_VOLATILE", "after") };
+        assert!(
+            resolve_volatile_placement().is_err(),
+            "unknown value fails closed"
+        );
+        unsafe { std::env::remove_var("DANSO_GLM_VOLATILE") };
+    }
+
+    fn glm_with(placement: VolatilePlacement) -> Glm {
+        let mut glm = Glm::new_with_timeout(
+            "m".into(),
+            "k".into(),
+            GLM_GENERAL_BASE_URL,
+            None,
+            4096,
+            true,
+            60,
+        )
+        .unwrap();
+        glm.set_volatile_placement(placement);
+        glm
+    }
+
+    fn messages_for(glm: &Glm, volatile: &str, history: &[Value]) -> Vec<Value> {
+        glm.body(&ModelRequest {
+            system: crate::provider::SystemParts {
+                stable: "STABLE",
+                volatile,
+            },
+            messages: history,
+            tools: &[],
+        })
+        .unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    fn sample_history(rounds: usize) -> Vec<Value> {
+        let mut history = vec![json!({"role":"user","content":"task"})];
+        for i in 0..rounds {
+            history.push(json!({"role":"assistant","content":[
+                {"type":"toolCall","id":format!("c{i}"),"name":"read","arguments":{"path":"a"}}]}));
+            history.push(
+                json!({"role":"toolResult","toolCallId":format!("c{i}"),"isError":false,
+                "content":[{"type":"text","text":format!("out {i}")}]}),
+            );
+        }
+        history
+    }
+
+    /// Default head: one leading `stable + "\n" + volatile`, exactly as before.
+    #[test]
+    fn head_placement_keeps_the_joined_leading_system_message() {
+        let history = sample_history(1);
+        let messages = messages_for(&glm_with(VolatilePlacement::Head), "remaining=7", &history);
+        assert_eq!(
+            messages[0],
+            json!({"role":"system","content":"STABLE\nremaining=7"})
+        );
+        assert_eq!(messages.len(), 1 + history.len());
+        assert_eq!(messages.last().unwrap()["role"], json!("tool"));
+    }
+
+    /// Tail: stable in front, volatile as the one trailing system message.
+    #[test]
+    fn tail_placement_moves_volatile_after_the_history() {
+        let history = sample_history(1);
+        let messages = messages_for(&glm_with(VolatilePlacement::Tail), "remaining=7", &history);
+        assert_eq!(messages[0], json!({"role":"system","content":"STABLE"}));
+        assert_eq!(messages.len(), 2 + history.len());
+        assert_eq!(
+            messages.last().unwrap(),
+            &json!({"role":"system","content":"remaining=7"})
+        );
+        assert_eq!(messages.iter().filter(|m| m["role"] == "system").count(), 2);
+    }
+
+    /// The point of tail: the next request of the run (one more round, a new
+    /// `remaining`) starts with the previous request minus its trailing
+    /// guidance, byte for byte. Under head the first message already differs.
+    #[test]
+    fn tail_placement_keeps_the_history_prefix_byte_identical_across_requests() {
+        let bytes = |m: &[Value]| serde_json::to_vec(m).unwrap();
+        let tail = glm_with(VolatilePlacement::Tail);
+        let first = messages_for(&tail, "remaining=9", &sample_history(2));
+        let second = messages_for(&tail, "remaining=8", &sample_history(3));
+        let shared = first.len() - 1;
+        assert_eq!(bytes(&first[..shared]), bytes(&second[..shared]));
+
+        let head = glm_with(VolatilePlacement::Head);
+        let first = messages_for(&head, "remaining=9", &sample_history(2));
+        let second = messages_for(&head, "remaining=8", &sample_history(3));
+        assert_ne!(
+            first[0], second[0],
+            "head re-renders the leading message every request"
+        );
+    }
+
+    /// No volatile part (summarizer, extraction): tail renders exactly like head.
+    #[test]
+    fn tail_placement_without_volatile_equals_head() {
+        let history = sample_history(1);
+        assert_eq!(
+            messages_for(&glm_with(VolatilePlacement::Tail), "", &history),
+            messages_for(&glm_with(VolatilePlacement::Head), "", &history)
+        );
     }
 }

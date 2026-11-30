@@ -432,6 +432,7 @@ impl Environment {
             "DANSO_GLM_BASE_URL",
             "DANSO_GLM_ENDPOINT",
             "DANSO_GLM_THINKING",
+            "DANSO_GLM_VOLATILE",
             "ZAI_API_KEY",
         ];
         let saved = NAMES

@@ -62,6 +62,14 @@ invocation fails closed as a configuration error. `--glm-thinking
 <enabled|disabled>` (env `DANSO_GLM_THINKING`, default `enabled`) toggles the
 GLM `thinking` body field.
 
+`DANSO_GLM_VOLATILE=<head|tail>` (default `head`; issue #217) places the
+per-request budget guidance (`remaining=N`). `head` keeps today's single
+leading system message `stable + "\n" + volatile`. `tail` sends only the
+stable part first and the guidance as one trailing system message after the
+history, so the history prefix stays byte-identical between requests and can
+be a prompt-cache hit. Any other value fails closed. `tail` stays opt-in until
+the A/B in [staged-context.md](staged-context.md) adopts it.
+
 | Profile | Recommended invocation | Notes |
 | --- | --- | --- |
 | `glm-5.3-flash` | `scripts/danso-glm` (≡ `--provider glm --model glm-5.3-flash --glm-endpoint coding --reasoning-effort low --max-turns 48 --provider-timeout-seconds 120`) | Fast lane; the native provider/model compaction default is used unless an explicit threshold is supplied. Apply `--repeat-limit 3` when it repeats identical reads. |

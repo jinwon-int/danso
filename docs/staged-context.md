@@ -44,6 +44,14 @@ user-side block, is a separate change and should come first if measurement
 confirms the finding. The hysteresis below is designed for that cache-friendly
 state, so P2 does not need rework when it lands.
 
+Measured (issue #217, 2026-11-28): 14,584 GLM requests from existing journals.
+Of the 10,545 requests whose previous prompt exceeded 20k tokens, only 39
+(0.4%) read the history from cache; 99.6% stayed at a fixed ~8k-token
+`cacheRead`. The finding holds for GLM. The opt-in `DANSO_GLM_VOLATILE=tail`
+([providers.md](providers.md)) moves the guidance after the history; its
+effect is measured the same way before the default changes. OpenAI is not
+changed yet (no session records to measure).
+
 ## P2 — soft stage (B1): request-only elision with hysteresis
 
 ### Rule
