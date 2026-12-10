@@ -516,6 +516,20 @@ fn main() {
         }
         return;
     }
+    // Hande is a service entry point like Telegram: it owns one responder
+    // socket and keeps all turns in this process.
+    if std::env::args().nth(1).as_deref() == Some("hande") {
+        if let Err(error) = danso::hande::HandeArgs::try_parse_from(std::env::args_os().skip(1)) {
+            let code = error.exit_code();
+            error.print().ok();
+            std::process::exit(code);
+        }
+        if let Err(_error) = danso::hande::run() {
+            eprintln!("hande service failed");
+            std::process::exit(1);
+        }
+        return;
+    }
     // The memory subcommand is synchronous and provider-free; it short-circuits
     // before the async runtime is touched (issue #52 M1).
     if std::env::args().nth(1).as_deref() == Some("memory") {

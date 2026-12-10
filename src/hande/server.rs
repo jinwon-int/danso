@@ -28,7 +28,7 @@ use tokio::{
 };
 
 /// The socket's file name inside the channel's data directory.
-pub(crate) const SOCKET_FILE_NAME: &str = "responder.sock";
+pub const SOCKET_FILE_NAME: &str = "responder.sock";
 /// How long one frame may take to leave. A bot that has stopped reading must
 /// not keep the responder from finishing or shutting down.
 pub(crate) const SEND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -79,6 +79,7 @@ impl Server {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }

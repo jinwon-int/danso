@@ -243,10 +243,20 @@ pub(crate) enum Outbound {
         turn_id: Option<TurnId>,
         accepted: bool,
     },
+    /// One page of a long answer that is not the last (`kind: "part"`).
+    Part {
+        turn_id: TurnId,
+        text: String,
+        part: usize,
+        parts: usize,
+    },
     Complete {
         turn_id: TurnId,
         text: String,
         session_id: String,
+        /// How many pages the answer was split into, when it was split;
+        /// this frame carries the last one.
+        parts: Option<usize>,
     },
     Uncertain {
         turn_id: TurnId,
@@ -282,13 +292,32 @@ impl Outbound {
             Self::Control { turn_id, accepted } => {
                 json!({"type": "control", "turn_id": id(turn_id), "accepted": accepted})
             }
+            Self::Part {
+                turn_id,
+                text,
+                part,
+                parts,
+            } => json!({
+                "type": "interim", "turn_id": turn_id.as_str(), "kind": "part",
+                "part": part, "parts": parts, "text": text,
+            }),
             Self::Complete {
                 turn_id,
                 text,
                 session_id,
+                parts: None,
             } => json!({
                 "type": "result", "turn_id": turn_id.as_str(), "status": "complete",
                 "text": text, "session_id": session_id,
+            }),
+            Self::Complete {
+                turn_id,
+                text,
+                session_id,
+                parts: Some(parts),
+            } => json!({
+                "type": "result", "turn_id": turn_id.as_str(), "status": "complete",
+                "text": text, "session_id": session_id, "part": parts, "parts": parts,
             }),
             Self::Uncertain {
                 turn_id,
@@ -490,9 +519,30 @@ mod tests {
             written(Outbound::Complete {
                 turn_id: id(),
                 text: "line one\nline two".to_string(),
-                session_id: "s1".to_string()
+                session_id: "s1".to_string(),
+                parts: None,
             }),
             json!({"type": "result", "turn_id": "t-12", "status": "complete", "session_id": "s1", "text": "line one\nline two"})
+        );
+        // A long answer: the earlier pages as `part` interims, the last page
+        // as the result carrying the page count.
+        assert_eq!(
+            written(Outbound::Part {
+                turn_id: id(),
+                text: "(1/3)\nfirst".to_string(),
+                part: 1,
+                parts: 3,
+            }),
+            json!({"type": "interim", "turn_id": "t-12", "kind": "part", "part": 1, "parts": 3, "text": "(1/3)\nfirst"})
+        );
+        assert_eq!(
+            written(Outbound::Complete {
+                turn_id: id(),
+                text: "(3/3)\nlast".to_string(),
+                session_id: "s1".to_string(),
+                parts: Some(3),
+            }),
+            json!({"type": "result", "turn_id": "t-12", "status": "complete", "session_id": "s1", "text": "(3/3)\nlast", "part": 3, "parts": 3})
         );
         assert_eq!(
             written(Outbound::Uncertain {
@@ -539,6 +589,7 @@ mod tests {
             turn_id: turn_id("t-12"),
             text: "x".repeat(bytes),
             session_id: "s1".to_string(),
+            parts: None,
         };
         assert!(frame(MAX_OUTBOUND_LINE_BYTES - 1024).to_line().is_ok());
         assert_eq!(
