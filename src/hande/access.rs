@@ -69,6 +69,11 @@ impl Access {
         })
     }
 
+    /// How many actors may start a turn.
+    pub(crate) fn actor_count(&self) -> usize {
+        self.actors.len()
+    }
+
     /// Decide one turn. The order follows the reference responder: a
     /// moderated turn first, then the sender, then the room.
     pub(crate) fn admit(&self, turn: &Turn) -> Result<Admitted, Rejection> {

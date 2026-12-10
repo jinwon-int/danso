@@ -18,9 +18,9 @@ pub mod failure;
 // validation is part of every build. The crate it leans on (`danso-ops`) is an
 // unconditional dependency; only the CLI surface is feature-gated.
 pub mod fetch;
-/// The Hande channel adapter (#213 step 2, `docs/hande.md`). Not reachable
-/// from a command yet: only the port's wire types and turn admission exist.
-pub(crate) mod hande;
+/// The Hande channel adapter (#213 step 2, `docs/hande.md`): `danso hande`
+/// serves the responder port a Hande bot connects to.
+pub mod hande;
 pub mod long_task;
 pub mod memory;
 pub mod output;
