@@ -284,6 +284,19 @@ mod tests {
         TurnId::parse(value).expect("turn id")
     }
 
+    /// A data directory as the service requires it: owner-only. The mode a
+    /// fresh temporary directory gets depends on the umask, so set it.
+    fn data_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("data dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700");
+        }
+        dir
+    }
+
     async fn connect(server: &Server) -> UnixStream {
         UnixStream::connect(server.path()).await.expect("connect")
     }
@@ -306,7 +319,7 @@ mod tests {
 
     #[tokio::test]
     async fn frames_flow_both_ways_one_line_each() {
-        let dir = tempfile::tempdir().expect("data dir");
+        let dir = data_dir();
         let mut server = Server::bind(dir.path()).expect("bind");
         let mut bot = connect(&server).await;
         let Connection {
@@ -339,7 +352,7 @@ mod tests {
 
     #[tokio::test]
     async fn lines_are_split_on_newlines_however_the_bytes_arrive() {
-        let dir = tempfile::tempdir().expect("data dir");
+        let dir = data_dir();
         let mut server = Server::bind(dir.path()).expect("bind");
         let mut bot = connect(&server).await;
         let mut reader = connection(&mut server).await.reader;
@@ -387,7 +400,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unreadable_line_ends_the_connection() {
-        let dir = tempfile::tempdir().expect("data dir");
+        let dir = data_dir();
         let mut server = Server::bind(dir.path()).expect("bind");
 
         let mut bot = connect(&server).await;
@@ -425,7 +438,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_second_connection_is_closed_while_the_first_is_alive() {
-        let dir = tempfile::tempdir().expect("data dir");
+        let dir = data_dir();
         let mut server = Server::bind(dir.path()).expect("bind");
         let mut first = connect(&server).await;
         let mut held = connection(&mut server).await;
@@ -459,7 +472,7 @@ mod tests {
 
     #[tokio::test]
     async fn sending_to_a_bot_that_is_gone_or_not_reading_ends_the_connection() {
-        let dir = tempfile::tempdir().expect("data dir");
+        let dir = data_dir();
         let mut server = Server::bind(dir.path()).expect("bind");
         let status = |bytes: usize| Outbound::Status {
             turn_id: turn_id("t-1"),
@@ -513,7 +526,7 @@ mod tests {
     #[tokio::test]
     async fn the_socket_is_owner_only_and_never_shared_between_two_responders() {
         use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-        let dir = tempfile::tempdir().expect("data dir");
+        let dir = data_dir();
         let server = Server::bind(dir.path()).expect("bind");
         let metadata = std::fs::symlink_metadata(server.path()).expect("socket file");
         assert!(metadata.file_type().is_socket());
