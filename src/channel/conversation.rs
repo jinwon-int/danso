@@ -51,6 +51,22 @@ impl ConversationKey {
         );
         Ok(Self(format!("{actor}-{room}")))
     }
+
+    /// A key read back from where one was stored — a record's file stem, a
+    /// field of the record itself. `None` unless it is 1..=128 bytes of
+    /// `[A-Za-z0-9_-]`.
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        let valid = !value.is_empty()
+            && value.len() <= 128
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
+        valid.then(|| Self(value.to_string()))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 /// An integer id in decimal: digits and, for a negative id, a leading `-`.
@@ -234,7 +250,9 @@ mod tests {
 
     #[test]
     fn actor_and_room_key_conversations_without_collisions() {
-        let key = |actor, room| ConversationKey::for_actor_room(actor, room).expect("valid");
+        fn key(actor: &str, room: &str) -> ConversationKey {
+            ConversationKey::for_actor_room(actor, room).expect("valid")
+        }
         assert_eq!(key("owner", "family").0, "owner-family");
         // The first dash is the boundary: a dash can only come from the room.
         assert_ne!(key("owner", "a-b"), key("owner_a", "b"));
@@ -254,6 +272,16 @@ mod tests {
                 "{actor:?} {room:?}"
             );
         }
+        // What was stored is read back as the same key; anything else is not a key.
+        assert_eq!(
+            ConversationKey::parse("owner-family"),
+            Some(key("owner", "family"))
+        );
+        assert_eq!(key("owner", "family").as_str(), "owner-family");
+        for bad in ["", "a/b", "..", "owner room", "방"] {
+            assert_eq!(ConversationKey::parse(bad), None, "{bad:?}");
+        }
+        assert_eq!(ConversationKey::parse(&"k".repeat(129)), None);
         let long_actor = "a".repeat(33);
         let long_room = "r".repeat(65);
         assert!(ConversationKey::for_actor_room(&long_actor, "room").is_err());

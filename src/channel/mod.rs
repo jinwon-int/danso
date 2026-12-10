@@ -12,6 +12,7 @@
 
 pub(crate) mod commands;
 pub(crate) mod conversation;
+pub(crate) mod record_file;
 pub(crate) mod runner;
 pub(crate) mod settings;
 pub(crate) mod turn;
