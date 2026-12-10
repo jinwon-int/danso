@@ -1,14 +1,18 @@
 //! What every chat channel shares (#213 ①): run settings, the in-process
-//! turn runner, the private data-directory rule and per-turn usage counters.
+//! turn runner, the command surface, the state of a turn in flight, the
+//! private data-directory rule and per-turn usage counters.
 //!
-//! Telegram is the first adapter (`crate::telegram`); a Matrix adapter is
-//! designed in #213. Nothing here talks to a channel API: a channel turns
-//! updates into turns and renders their progress, and this module runs them.
+//! Telegram is the first adapter (`crate::telegram`); the second is Hande
+//! (#213, as rescoped on 2026-11-27). Nothing here talks to a channel API: a
+//! channel turns updates into turns and renders their progress, and this
+//! module runs them.
 //! Error text names the channel through a `label`, so moving this code out of
 //! the Telegram service changed no message Telegram prints.
 
+pub(crate) mod commands;
 pub(crate) mod runner;
 pub(crate) mod settings;
+pub(crate) mod turn;
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};

@@ -7,11 +7,18 @@
 
 use super::{
     TelegramConfig, TelegramFoundation, Update, ensure_private_dir,
-    store::{ConversationRecord, ConversationStore, UsageRecord},
+    store::{ConversationRecord, ConversationStore},
 };
 use crate::channel::{
+    commands::{
+        CommandInput, CommandKind, DISTILL_USAGE, HISTORY_USAGE, MEMORY_PROMOTE_USAGE,
+        RESUME_USAGE, TASK_PAUSE_REQUESTED, TASK_PAUSE_USAGE, TASK_RESUME_USAGE, TASK_USAGE,
+        distill_reply, format_usage, history_reply, memory_promote_reply, parse_command,
+        valid_distill_id,
+    },
     runner::{InProcessRunner, ProgressEvent, TurnControls, TurnOutcome},
     settings::{RunSettings, validate_effort, validate_model},
+    turn::format_progress,
 };
 
 /// Names this channel in the shared run settings and runner error text.
@@ -34,7 +41,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicI64, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -42,15 +49,6 @@ use tokio::sync::{Notify, mpsc, oneshot};
 
 const JOURNALS_DIR: &str = "journals";
 const HEALTH_FILE_NAME: &str = "health.json";
-
-const TASK_USAGE: &str = "Usage: /task <prompt>";
-const TASK_PAUSE_USAGE: &str = "Usage: /task_pause";
-const TASK_RESUME_USAGE: &str = "Usage: /task_resume";
-const DISTILL_USAGE: &str = "Usage: /distill";
-const MEMORY_PROMOTE_USAGE: &str = "Usage: /memory_promote <fact-id>";
-const RESUME_USAGE: &str = "Usage: /resume";
-const HISTORY_USAGE: &str = "Usage: /history";
-const TASK_PAUSE_REQUESTED: &str = "pause requested; takes effect at the next safe checkpoint";
 
 /// The command has deliberately no CLI flags. Runtime and provider
 /// configuration comes from the documented environment so the service cannot
@@ -111,69 +109,25 @@ fn atomic_write_health(path: &std::path::Path, payload: &[u8]) -> Result<()> {
     result
 }
 
-struct ActiveTurn {
-    cancel: Arc<Notify>,
-    pause_requested: Arc<AtomicBool>,
-    cancellation_reason: Arc<AtomicU8>,
-    cancelled: AtomicBool,
-    completed: AtomicBool,
-    progress_message_id: AtomicI64,
-    session_id: String,
-    long_task: bool,
-    started_at: Instant,
-}
+/// The one Telegram message a turn's progress is edited into. Zero until the
+/// message has been sent.
+#[derive(Default)]
+struct ProgressMessage(AtomicI64);
 
-impl ActiveTurn {
-    fn new(session_id: String, long_task: bool) -> Arc<Self> {
-        Arc::new(Self {
-            cancel: Arc::new(Notify::new()),
-            pause_requested: Arc::new(AtomicBool::new(false)),
-            cancellation_reason: Arc::new(AtomicU8::new(0)),
-            cancelled: AtomicBool::new(false),
-            completed: AtomicBool::new(false),
-            progress_message_id: AtomicI64::new(0),
-            session_id,
-            long_task,
-            started_at: Instant::now(),
-        })
+impl ProgressMessage {
+    fn set(&self, message_id: i64) {
+        self.0.store(message_id, Ordering::Release);
     }
 
-    fn interrupt(&self) {
-        if !self.completed.load(Ordering::Acquire) {
-            self.cancelled.store(true, Ordering::Release);
-            self.cancellation_reason.store(1, Ordering::Release);
-        }
-        // notify_one retains a permit if the turn thread has not reached its
-        // select yet; notify_waiters would lose an early /stop notification.
-        self.cancel.notify_one();
-    }
-
-    fn request_pause(&self) {
-        if !self.completed.load(Ordering::Acquire) {
-            self.pause_requested.store(true, Ordering::Release);
-        }
-    }
-
-    fn clear_pause_request(&self) {
-        self.pause_requested.store(false, Ordering::Release);
-    }
-
-    fn is_running(&self) -> bool {
-        !self.completed.load(Ordering::Acquire)
-    }
-
-    fn set_progress_message(&self, message_id: i64) {
-        self.progress_message_id
-            .store(message_id, Ordering::Release);
-    }
-
-    fn progress_message(&self) -> Option<i64> {
-        match self.progress_message_id.load(Ordering::Acquire) {
+    fn get(&self) -> Option<i64> {
+        match self.0.load(Ordering::Acquire) {
             0 => None,
             message_id => Some(message_id),
         }
     }
 }
+
+type ActiveTurn = crate::channel::turn::ActiveTurn<ProgressMessage>;
 
 struct PreparedTurn {
     active: Arc<ActiveTurn>,
@@ -751,113 +705,6 @@ impl TelegramService {
             .unwrap_or_else(|| ConversationRecord::new(chat_id, -1, None)))
     }
 
-    fn memory_route(&self) -> Result<crate::memory::Route> {
-        crate::memory::Route::new(
-            &self.inner.settings.memory_root,
-            &self.inner.settings.memory_scope,
-        )
-    }
-
-    fn distill_reply(&self, record: &ConversationRecord) -> String {
-        let Some(session_id) = &record.session_pointer else {
-            return "No session journal is available for distillation.".to_string();
-        };
-        let Ok(session_path) = self.inner.runner.require_session_file(session_id) else {
-            return "No session journal is available for distillation.".to_string();
-        };
-        let Ok(route) = self.memory_route() else {
-            return "Distillation is unavailable.".to_string();
-        };
-        match crate::memory::distill::journal::enqueue(
-            &route,
-            &session_path,
-            "explicit",
-            danso_ops::clock::now(),
-        ) {
-            Ok(crate::memory::distill::journal::EnqueueOutcome::Enqueued { job_id }) => {
-                format!("Distill enqueued: job_id={job_id}.")
-            }
-            Ok(crate::memory::distill::journal::EnqueueOutcome::AlreadyPending { job_id }) => {
-                format!("Distill already pending: job_id={job_id}.")
-            }
-            Ok(crate::memory::distill::journal::EnqueueOutcome::Skipped { reason }) => {
-                format!("Distill skipped: reason={reason}.")
-            }
-            Err(_) => "Distillation is unavailable.".to_string(),
-        }
-    }
-
-    fn memory_promote_reply(&self, fact_id: &str) -> String {
-        let Ok(route) = self.memory_route() else {
-            return "Memory promotion is unavailable.".to_string();
-        };
-        let result = crate::memory::promote::promote(
-            route.root(),
-            &self.inner.settings.memory_scope,
-            fact_id,
-            danso_ops::clock::now(),
-            crate::memory::paths::LOCK_TIMEOUT_DEFAULT_MS,
-        );
-        match result {
-            Ok(result) if result.promoted => format!(
-                "Memory fact promoted: destination_fact_id={} promotion_id={}",
-                result.destination_fact_id, result.promotion_id
-            ),
-            Ok(result) => format!(
-                "Memory fact already-promoted: destination_fact_id={} promotion_id={}",
-                result.destination_fact_id, result.promotion_id
-            ),
-            Err(_) => "Memory promotion is unavailable.".to_string(),
-        }
-    }
-
-    fn history_reply(&self, state: &Arc<ChatState>, record: &ConversationRecord) -> String {
-        let Some(current) = &record.session_pointer else {
-            return "No session history is available.".to_string();
-        };
-        let active = state
-            .active
-            .lock()
-            .expect("Telegram active-turn lock")
-            .as_ref()
-            .is_some_and(|active| active.is_running());
-        let mut sessions = Vec::with_capacity(1 + record.previous_sessions.len());
-        sessions.push(("current", current.clone(), active));
-        sessions.extend(
-            record
-                .previous_sessions
-                .iter()
-                .cloned()
-                .map(|session| ("previous", session, false)),
-        );
-        let mut lines = vec!["Session history:".to_string()];
-        for (position, (which, session_id, active)) in sessions.into_iter().enumerate() {
-            let Ok(timestamps) = self.inner.runner.session_timestamps(&session_id) else {
-                return "Session history is unavailable.".to_string();
-            };
-            let category = if active || (position == 0 && record.turn_active) {
-                "active turn"
-            } else if self
-                .inner
-                .runner
-                .session_status(&session_id)
-                .ok()
-                .is_some_and(|status| status["state"] == "paused")
-            {
-                "paused task"
-            } else {
-                "idle"
-            };
-            lines.push(format!(
-                "{which} {} — {category} — created={} updated={}",
-                short_session_id(&session_id),
-                timestamps.started_at,
-                timestamps.updated_at
-            ));
-        }
-        lines.join("\n")
-    }
-
     fn mark_update(&self, chat_id: i64, update_id: i64) -> Result<()> {
         let state = self.chat(chat_id);
         let _record = state.record.lock().expect("Telegram record lock");
@@ -1013,7 +860,7 @@ impl TelegramService {
                 CommandKind::Usage => Some(if command.invalid_shape {
                     "Usage: /usage".to_string()
                 } else {
-                    format_usage(&record)
+                    format_usage(record.last_turn_usage.as_ref(), &record.usage)
                 }),
                 CommandKind::Task => {
                     let prompt = command.argument;
@@ -1107,7 +954,11 @@ impl TelegramService {
                     if command.invalid_shape {
                         Some(DISTILL_USAGE.to_string())
                     } else {
-                        Some(self.distill_reply(&record))
+                        Some(distill_reply(
+                            &self.inner.runner,
+                            &self.inner.settings,
+                            record.session_pointer.as_deref(),
+                        ))
                     }
                 }
                 CommandKind::MemoryPromote => {
@@ -1121,7 +972,8 @@ impl TelegramService {
                     } else if !self.inner.settings.memory_scope.starts_with("private-") {
                         Some("Memory promotion requires a private memory scope.".to_string())
                     } else {
-                        Some(self.memory_promote_reply(
+                        Some(memory_promote_reply(
+                            &self.inner.settings,
                             command.argument.as_deref().expect("validated fact id"),
                         ))
                     }
@@ -1156,7 +1008,19 @@ impl TelegramService {
                     if command.invalid_shape {
                         Some(HISTORY_USAGE.to_string())
                     } else {
-                        Some(self.history_reply(&state, &record))
+                        let running = state
+                            .active
+                            .lock()
+                            .expect("Telegram active-turn lock")
+                            .as_ref()
+                            .is_some_and(|active| active.is_running());
+                        Some(history_reply(
+                            &self.inner.runner,
+                            record.session_pointer.as_deref(),
+                            &record.previous_sessions,
+                            running,
+                            record.turn_active,
+                        ))
                     }
                 }
                 CommandKind::Unknown => Some(
@@ -1302,7 +1166,11 @@ impl TelegramService {
         record.model = Some(model.clone());
         record.session_pointer = Some(task.session_pointer.clone());
         record.mark_turn_active();
-        let active = ActiveTurn::new(task.session_pointer.clone(), true);
+        let active = ActiveTurn::new(
+            task.session_pointer.clone(),
+            true,
+            ProgressMessage::default(),
+        );
         *state.active.lock().expect("Telegram active-turn lock") = Some(Arc::clone(&active));
         Ok(PreparedTurn {
             active,
@@ -1334,7 +1202,11 @@ impl TelegramService {
         record.model = Some(model.clone());
         record.session_pointer = Some(session_id.clone());
         record.mark_turn_active();
-        let active = ActiveTurn::new(session_id.clone(), long_task.is_some());
+        let active = ActiveTurn::new(
+            session_id.clone(),
+            long_task.is_some(),
+            ProgressMessage::default(),
+        );
         *state.active.lock().expect("Telegram active-turn lock") = Some(Arc::clone(&active));
         Ok(PreparedTurn {
             active,
@@ -1366,9 +1238,7 @@ impl TelegramService {
                 return Err(error);
             }
         };
-        prepared
-            .active
-            .set_progress_message(progress_message.message_id);
+        prepared.active.progress.set(progress_message.message_id);
         {
             let _record = state.record.lock().expect("Telegram record lock");
             let mut record = match self.load_record(chat_id) {
@@ -1771,7 +1641,7 @@ impl TelegramService {
     }
 
     async fn edit_progress(&self, chat_id: i64, active: &ActiveTurn, text: &str) {
-        let Some(message_id) = active.progress_message() else {
+        let Some(message_id) = active.progress.get() else {
             return;
         };
         if self
@@ -1793,132 +1663,6 @@ impl TelegramService {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CommandKind {
-    Start,
-    New,
-    Stop,
-    Model,
-    Effort,
-    Usage,
-    Task,
-    TaskPause,
-    TaskResume,
-    Distill,
-    MemoryPromote,
-    Resume,
-    History,
-    Unknown,
-}
-
-#[derive(Debug)]
-struct CommandInput {
-    kind: CommandKind,
-    argument: Option<String>,
-    invalid_shape: bool,
-}
-
-fn parse_command(text: &str) -> Option<CommandInput> {
-    let trimmed = text.trim();
-    if !trimmed.starts_with('/') {
-        return None;
-    }
-    let command_end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
-    let command = trimmed.get(..command_end)?.strip_prefix('/')?;
-    let command = command.split('@').next().unwrap_or(command);
-    let kind = match command.to_ascii_lowercase().as_str() {
-        "start" => CommandKind::Start,
-        "new" => CommandKind::New,
-        "stop" => CommandKind::Stop,
-        "model" => CommandKind::Model,
-        "effort" => CommandKind::Effort,
-        "usage" => CommandKind::Usage,
-        "task" => CommandKind::Task,
-        "task_pause" => CommandKind::TaskPause,
-        "task_resume" => CommandKind::TaskResume,
-        "distill" => CommandKind::Distill,
-        "memory_promote" => CommandKind::MemoryPromote,
-        "resume" => CommandKind::Resume,
-        "history" => CommandKind::History,
-        _ => CommandKind::Unknown,
-    };
-    let rest = trimmed.get(command_end..).unwrap_or_default();
-    let argument = if kind == CommandKind::Task {
-        let prompt = rest.trim();
-        (!prompt.is_empty()).then(|| prompt.to_string())
-    } else {
-        rest.split_whitespace().next().map(str::to_string)
-    };
-    let invalid_shape = if kind == CommandKind::Task {
-        false
-    } else {
-        let mut parts = rest.split_whitespace();
-        let _ = parts.next();
-        parts.next().is_some()
-            || (matches!(
-                kind,
-                CommandKind::Start
-                    | CommandKind::New
-                    | CommandKind::Stop
-                    | CommandKind::Usage
-                    | CommandKind::TaskPause
-                    | CommandKind::TaskResume
-                    | CommandKind::Distill
-                    | CommandKind::Resume
-                    | CommandKind::History
-            ) && argument.is_some())
-    };
-    Some(CommandInput {
-        kind,
-        argument,
-        invalid_shape,
-    })
-}
-
-fn valid_distill_id(fact_id: &str) -> bool {
-    fact_id.len() == "distill-".len() + 12
-        && fact_id.starts_with("distill-")
-        && fact_id["distill-".len()..]
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-fn short_session_id(session_id: &str) -> String {
-    let bytes = session_id.as_bytes();
-    if bytes.len() < 8
-        || !bytes[..8]
-            .iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
-    {
-        return "unknown".to_string();
-    }
-    String::from_utf8(bytes[..8].to_vec()).unwrap_or_else(|_| "unknown".to_string())
-}
-
-fn format_usage(record: &ConversationRecord) -> String {
-    let last = match &record.last_turn_usage {
-        Some(usage) => format_usage_record(usage),
-        None => "none".to_string(),
-    };
-    format!(
-        "Last-turn usage: {last}\nPer-chat aggregate usage: {}",
-        format_usage_record(&record.usage)
-    )
-}
-
-fn format_usage_record(usage: &UsageRecord) -> String {
-    format!(
-        "requests={}, input_tokens={}, output_tokens={}, cache_read_tokens={}, \
-         cache_write_tokens={}, total_tokens={}",
-        usage.requests,
-        usage.input_tokens,
-        usage.output_tokens,
-        usage.cache_read_tokens,
-        usage.cache_write_tokens,
-        usage.total_tokens
-    )
-}
-
 fn split_message(text: &str, limit: usize) -> Vec<String> {
     let mut parts = Vec::new();
     let mut current = String::new();
@@ -1932,16 +1676,6 @@ fn split_message(text: &str, limit: usize) -> Vec<String> {
         parts.push(current);
     }
     parts
-}
-
-fn format_progress(active: &ActiveTurn, last_tool: Option<&(String, u64)>) -> String {
-    let elapsed_seconds = active.started_at.elapsed().as_secs();
-    match last_tool {
-        Some((name, tool_seconds)) => {
-            format!("⏳ Turn in progress — {elapsed_seconds}s\nTool {name} — {tool_seconds}s")
-        }
-        None => format!("⏳ Turn in progress — {elapsed_seconds}s"),
-    }
 }
 
 async fn wait_for_heartbeat(interval: &mut Option<tokio::time::Interval>) {
@@ -1978,35 +1712,6 @@ pub fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::channel::runner::safe_tool_name;
-
-    #[test]
-    fn commands_accept_bot_suffix_and_reject_extra_arguments() {
-        assert_eq!(
-            parse_command("/start@danso").map(|command| command.kind),
-            Some(CommandKind::Start)
-        );
-        let model = parse_command("/model gpt-test").unwrap();
-        assert_eq!(model.kind, CommandKind::Model);
-        assert_eq!(model.argument.as_deref(), Some("gpt-test"));
-        assert!(!model.invalid_shape);
-        assert!(parse_command("/usage now").unwrap().invalid_shape);
-    }
-
-    #[test]
-    fn task_parser_keeps_the_whole_free_form_prompt() {
-        let task = parse_command("/task  inspect   src/telegram/service.rs  carefully ").unwrap();
-        assert_eq!(task.kind, CommandKind::Task);
-        assert_eq!(
-            task.argument.as_deref(),
-            Some("inspect   src/telegram/service.rs  carefully")
-        );
-        assert!(!task.invalid_shape);
-        assert_eq!(parse_command("/task").unwrap().argument, None);
-        assert!(valid_distill_id("distill-0123456789ab"));
-        assert!(!valid_distill_id("distill-0123456789aB"));
-        assert!(!valid_distill_id("distill-0123456789a"));
-    }
 
     #[test]
     fn message_splitting_obeys_character_limit() {
@@ -2018,15 +1723,5 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![4096, 4096, 1]
         );
-    }
-
-    #[test]
-    fn progress_labels_are_body_free() {
-        let active = ActiveTurn::new("session-id".to_string(), false);
-        let tool = safe_tool_name("bash /private/user/file.txt");
-        let text = format_progress(&active, Some(&(tool, 4)));
-        assert!(text.contains("4s"));
-        assert!(!text.contains('/'));
-        assert!(!text.contains("file.txt"));
     }
 }
