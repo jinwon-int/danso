@@ -1,15 +1,13 @@
 pub use crate::channel::UsageRecord;
-use crate::channel::{turn::TurnRecord, validate_usage};
+use crate::channel::{record_file, turn::TurnRecord, validate_usage};
 
 use super::{client::Update, ensure_private_dir};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    fmt,
-    fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    fmt, fs,
+    io::Read,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 const CONVERSATIONS_DIR: &str = "conversations";
@@ -290,7 +288,7 @@ impl ConversationStore {
 
     pub fn load(&self, chat_id: i64) -> Result<Option<ConversationRecord>> {
         let path = self.record_path(chat_id);
-        let Some(file) = open_record(&path)? else {
+        let Some(file) = record_file::open(&path, "Telegram")? else {
             return Ok(None);
         };
         let mut bytes = Vec::new();
@@ -322,7 +320,7 @@ impl ConversationStore {
             payload.len() as u64 <= MAX_RECORD_BYTES,
             "Telegram conversation record exceeds its size limit"
         );
-        atomic_write(&self.record_path(record.chat_id), &payload)
+        record_file::write(&self.record_path(record.chat_id), &payload, "Telegram")
     }
 
     pub fn save_record(&self, record: &ConversationRecord) -> Result<()> {
@@ -365,7 +363,7 @@ impl ConversationStore {
     /// relying on an in-memory poller.
     pub fn load_poll_offset(&self) -> Result<Option<i64>> {
         let path = self.data_dir.join(POLL_OFFSET_FILE);
-        let Some(file) = open_record(&path)? else {
+        let Some(file) = record_file::open(&path, "Telegram")? else {
             return Ok(None);
         };
         let mut bytes = Vec::new();
@@ -385,7 +383,7 @@ impl ConversationStore {
             );
         }
         let payload = serde_json::to_vec(&offset)?;
-        atomic_write(&self.data_dir.join(POLL_OFFSET_FILE), &payload)
+        record_file::write(&self.data_dir.join(POLL_OFFSET_FILE), &payload, "Telegram")
     }
 
     /// Advance a chat record monotonically after the caller has handled an
@@ -522,96 +520,4 @@ fn validate_record(record: &ConversationRecord) -> Result<()> {
     }
     validate_usage(&record.usage)?;
     Ok(())
-}
-
-fn open_record(path: &Path) -> Result<Option<File>> {
-    match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-        Ok(metadata) => {
-            ensure!(
-                metadata.is_file(),
-                "Telegram conversation record must be a regular file"
-            );
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                ensure!(
-                    metadata.uid() == unsafe { libc::geteuid() },
-                    "Telegram conversation record must be owned by the current user"
-                );
-                ensure!(
-                    metadata.nlink() == 1,
-                    "Telegram conversation record must not have hard links"
-                );
-                ensure!(
-                    metadata.mode() & 0o777 == 0o600,
-                    "Telegram conversation record must have mode 0600"
-                );
-            }
-        }
-    }
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    Ok(Some(options.open(path)?))
-}
-
-fn atomic_write(path: &Path, payload: &[u8]) -> Result<()> {
-    if let Ok(metadata) = fs::symlink_metadata(path) {
-        ensure!(
-            metadata.is_file(),
-            "Telegram conversation record must be a regular file"
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            ensure!(
-                metadata.nlink() == 1,
-                "Telegram conversation record has hard links"
-            );
-            ensure!(
-                metadata.uid() == unsafe { libc::geteuid() },
-                "Telegram conversation record has the wrong owner"
-            );
-            ensure!(
-                metadata.mode() & 0o777 == 0o600,
-                "Telegram conversation record must have mode 0600"
-            );
-        }
-    }
-    let dir = path
-        .parent()
-        .context("Telegram conversation record has no parent")?;
-    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-    let unique = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let name = path
-        .file_name()
-        .context("missing Telegram record name")?
-        .to_string_lossy();
-    let temp = dir.join(format!(".{name}.tmp-{}-{unique}", std::process::id()));
-    let result = (|| {
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut file = options.open(&temp)?;
-        file.write_all(payload)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp, path)?;
-        File::open(dir)?.sync_all()?;
-        Ok::<(), anyhow::Error>(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
 }
