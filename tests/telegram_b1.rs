@@ -3,7 +3,7 @@
 
 use danso::{
     session::Session,
-    telegram::{Chat, ConversationStore, Message, TelegramService, Update, User},
+    telegram::{Chat, ConversationStore, Message, TelegramService, TokenLock, Update, User},
 };
 use serde_json::Value;
 use std::{
@@ -525,6 +525,21 @@ where
     }
 }
 
+/// Wait until no service in this process still holds `data_dir`'s token lock.
+///
+/// The lock is released when the last service handle is dropped, and the task
+/// that delivers a turn's answer keeps a handle until it has finished — which
+/// is after the fixture has recorded the answer a test waits for. On this
+/// single-threaded test runtime that task cannot run until the test awaits,
+/// so `drop(service)` followed directly by a second service on the same
+/// directory raced it and met a held lock (#240). Call this between the two.
+async fn wait_for_service_release(data_dir: &Path) {
+    wait_for(Duration::from_secs(5), || {
+        TokenLock::acquire(data_dir).is_ok()
+    })
+    .await;
+}
+
 async fn wait_for_message(server: &LoopbackServer, expected: &str) {
     wait_for(Duration::from_secs(5), || {
         server
@@ -903,6 +918,7 @@ async fn long_task_pause_and_resume_preserve_the_journal_without_a_new_prompt() 
     persisted.follow_up_queue = vec!["queued after restart".to_string()];
     store.save(&persisted).expect("persist paused queue");
     drop(service);
+    wait_for_service_release(root.path()).await;
 
     let after_restart_bot = LoopbackServer::bot(None);
     let after_restart_provider = LoopbackServer::anthropic(None);
@@ -1139,6 +1155,10 @@ async fn memory_mode_read_injects_the_managed_block_into_service_turns() {
             "mode {mode:?}: managed block present must be {injected}"
         );
         drop(service);
+        // The answer has been sent, but the task that sent it may still be
+        // writing this chat's record: let it finish before the record is
+        // removed and the next mode starts a service here.
+        wait_for_service_release(root.path()).await;
         drop(environment);
         fs::remove_dir_all(root.path().join("conversations")).ok();
     }
@@ -1249,6 +1269,7 @@ async fn model_and_effort_overrides_survive_a_service_restart() {
         .expect("set effort");
     wait_for_sent_count(&bot, 2).await;
     drop(service);
+    wait_for_service_release(root.path()).await;
 
     let bot_after_restart = LoopbackServer::bot(None);
     environment.set("DANSO_TELEGRAM_API_BASE_URL", &bot_after_restart.base_url);
@@ -1430,6 +1451,7 @@ async fn restart_edits_orphan_progress_and_recovers_persisted_queue_and_session(
     record.follow_up_queue = vec!["after restart".to_string()];
     store.save(&record).expect("save simulated restart state");
     drop(service);
+    wait_for_service_release(root.path()).await;
 
     let after_restart_bot = LoopbackServer::bot(None);
     let after_restart_provider = LoopbackServer::anthropic(None);
