@@ -12,6 +12,7 @@
 //! without changing what the Telegram service does.
 
 use super::turn::ActiveTurn;
+use anyhow::{Result, ensure};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex, atomic::Ordering},
@@ -19,13 +20,38 @@ use std::{
 };
 
 /// Names one conversation of a channel: a string that is safe as a file
-/// stem and as a map key in a health document.
-///
-/// Only the integer form is constructed today, by the Telegram adapter. A
-/// constructor from a room name and an actor comes with the adapter that
-/// needs it, together with the rule for which strings it accepts.
+/// stem and as a map key in a health document — at most 128 bytes of
+/// `[A-Za-z0-9_-]`. Telegram keys a conversation by its chat id; Hande by
+/// the actor and the room.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct ConversationKey(String);
+
+impl ConversationKey {
+    /// The conversation one actor has in one room: `<actor>-<room>`.
+    ///
+    /// `actor` is 1..=32 bytes of `[A-Za-z0-9_]` and `room` 1..=64 bytes of
+    /// `[A-Za-z0-9_-]`. An actor cannot contain `-`, so the first `-` is the
+    /// boundary and two different (actor, room) pairs never share a key.
+    pub(crate) fn for_actor_room(actor: &str, room: &str) -> Result<Self> {
+        ensure!(
+            !actor.is_empty()
+                && actor.len() <= 32
+                && actor
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
+            "conversation actor must be 1..=32 bytes of [A-Za-z0-9_]"
+        );
+        ensure!(
+            !room.is_empty()
+                && room.len() <= 64
+                && room
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'),
+            "conversation room must be 1..=64 bytes of [A-Za-z0-9_-]"
+        );
+        Ok(Self(format!("{actor}-{room}")))
+    }
+}
 
 /// An integer id in decimal: digits and, for a negative id, a leading `-`.
 impl From<i64> for ConversationKey {
@@ -204,6 +230,34 @@ mod tests {
             ConversationKey::from(42_i64),
             ConversationKey::from(-42_i64)
         );
+    }
+
+    #[test]
+    fn actor_and_room_key_conversations_without_collisions() {
+        let key = |actor, room| ConversationKey::for_actor_room(actor, room).expect("valid");
+        assert_eq!(key("owner", "family").0, "owner-family");
+        // The first dash is the boundary: a dash can only come from the room.
+        assert_ne!(key("owner", "a-b"), key("owner_a", "b"));
+        assert_ne!(key("a", "b-c"), key("a_b", "c"));
+        assert_eq!(key(&"a".repeat(32), &"r".repeat(64)).0.len(), 97);
+        for (actor, room) in [
+            ("", "room"),
+            ("owner-pc", "room"),
+            ("o wner", "room"),
+            ("owner", ""),
+            ("owner", "a/b"),
+            ("owner", ".."),
+            ("owner", "방"),
+        ] {
+            assert!(
+                ConversationKey::for_actor_room(actor, room).is_err(),
+                "{actor:?} {room:?}"
+            );
+        }
+        let long_actor = "a".repeat(33);
+        let long_room = "r".repeat(65);
+        assert!(ConversationKey::for_actor_room(&long_actor, "room").is_err());
+        assert!(ConversationKey::for_actor_room("owner", &long_room).is_err());
     }
 
     #[test]
