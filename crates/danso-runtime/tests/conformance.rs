@@ -372,6 +372,34 @@ fn interrupt_during_provider_wait_is_cancelled_and_journal_stays_recoverable() {
 }
 
 #[test]
+fn back_to_back_turns_are_never_refused_as_already_active() {
+    // The closed event stream is the caller's only "turn is over" signal, so
+    // the very next send_turn must be accepted (danso#248). The window is
+    // narrow: repeat enough that a regression fails here, not once a month
+    // in CI.
+    const TURNS: usize = 40;
+    let fx = fixture(
+        (0..TURNS)
+            .map(|turn| Reply::Text(format!("reply {turn}")))
+            .collect(),
+    );
+    let runner = runner(&fx);
+    let session = runner
+        .start_or_resume(SessionRequest::new(&fx.workspace))
+        .unwrap();
+    for turn in 0..TURNS {
+        let stream = session
+            .send_turn(TurnInput::Prompt(format!("turn {turn}")), Arc::new(DenyAll))
+            .unwrap_or_else(|error| panic!("turn {turn} was refused: {error}"));
+        let events = collect(stream);
+        assert_eq!(kinds(&events).last(), Some(&"completion"), "turn {turn}");
+        // Nothing is running any more, so neither control has a target.
+        assert!(!session.request_pause(), "turn {turn}");
+        session.interrupt();
+    }
+}
+
+#[test]
 fn provider_failure_maps_to_a_body_free_error() {
     let fx = fixture(vec![Reply::Status(
         503,

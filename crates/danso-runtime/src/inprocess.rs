@@ -302,7 +302,20 @@ struct ActiveTurn {
     cancel: Arc<Notify>,
     pause: Arc<AtomicBool>,
     long_task: bool,
+    /// Set by the turn thread after the turn has released everything it
+    /// held and before it drops the last event sender.
+    done: Arc<AtomicBool>,
     handle: std::thread::JoinHandle<()>,
+}
+
+impl ActiveTurn {
+    /// Whether the turn is over. The closed event stream is the caller's
+    /// signal that it is, so this must already be true by then: a thread is
+    /// only reported as finished some time after its closure has returned,
+    /// which is too late for a caller that sends the next turn at once.
+    fn finished(&self) -> bool {
+        self.done.load(Ordering::Acquire) || self.handle.is_finished()
+    }
 }
 
 pub struct InProcessSession {
@@ -436,7 +449,7 @@ impl AgentSession for InProcessSession {
         );
         let mut active = self.active.lock().expect("turn lock");
         if let Some(turn) = active.as_ref() {
-            ensure!(turn.handle.is_finished(), "a turn is already active");
+            ensure!(turn.finished(), "a turn is already active");
         }
         let prompt = match input {
             TurnInput::Prompt(prompt) => prompt,
@@ -456,6 +469,8 @@ impl AgentSession for InProcessSession {
         let timeout = Duration::from_secs(self.template.timeout_seconds);
         let thread_cancel = Arc::clone(&cancel);
         let thread_tx = tx.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let thread_done = Arc::clone(&done);
         let handle = std::thread::Builder::new()
             .name(format!("danso-turn-{}", &self.id[..8]))
             .spawn(move || {
@@ -470,12 +485,18 @@ impl AgentSession for InProcessSession {
                         ))
                         .ok();
                 }
+                // run_turn has returned or unwound, so the journal, the
+                // provider and the turn's runtime are released. Mark the turn
+                // over before the stream closes, in that order.
+                thread_done.store(true, Ordering::Release);
+                drop(thread_tx);
             })
             .context("could not start turn thread")?;
         *active = Some(ActiveTurn {
             cancel,
             pause,
             long_task: self.template.long_task.is_some(),
+            done,
             handle,
         });
         drop(tx);
@@ -485,7 +506,7 @@ impl AgentSession for InProcessSession {
     fn interrupt(&self) {
         let active = self.active.lock().expect("turn lock");
         if let Some(turn) = active.as_ref()
-            && !turn.handle.is_finished()
+            && !turn.finished()
         {
             turn.cancel.notify_one();
         }
@@ -494,7 +515,7 @@ impl AgentSession for InProcessSession {
     fn request_pause(&self) -> bool {
         let active = self.active.lock().expect("turn lock");
         match active.as_ref() {
-            Some(turn) if turn.long_task && !turn.handle.is_finished() => {
+            Some(turn) if turn.long_task && !turn.finished() => {
                 turn.pause.store(true, Ordering::Release);
                 true
             }
