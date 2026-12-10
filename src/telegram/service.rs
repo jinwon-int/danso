@@ -16,9 +16,12 @@ use crate::channel::{
         distill_reply, format_usage, history_reply, memory_promote_reply, parse_command,
         valid_distill_id,
     },
+    conversation::{
+        ConversationKey, ConversationState, Conversations, RecordLoad, queue_follow_up,
+    },
     runner::{InProcessRunner, ProgressEvent, TurnControls, TurnOutcome},
     settings::{RunSettings, validate_effort, validate_model},
-    turn::format_progress,
+    turn::{self, format_progress},
 };
 
 /// Names this channel in the shared run settings and runner error text.
@@ -35,7 +38,6 @@ use danso_ops::{
     status::ServiceState,
 };
 use std::{
-    collections::{BTreeMap, HashMap},
     fs::{self, OpenOptions},
     io::Write,
     path::PathBuf,
@@ -43,7 +45,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicI64, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::sync::{Notify, mpsc, oneshot};
 
@@ -129,42 +131,11 @@ impl ProgressMessage {
 
 type ActiveTurn = crate::channel::turn::ActiveTurn<ProgressMessage>;
 
-struct PreparedTurn {
-    active: Arc<ActiveTurn>,
-    session_id: String,
-    model: String,
-    effort: Option<String>,
-    prompt: String,
-    long_task: Option<crate::runtime::LongTaskRun>,
-}
+type PreparedTurn = turn::PreparedTurn<ProgressMessage>;
 
-struct ChatState {
-    record: Mutex<()>,
-    active: Mutex<Option<Arc<ActiveTurn>>>,
-}
-
-impl ChatState {
-    fn new() -> Self {
-        Self {
-            record: Mutex::new(()),
-            active: Mutex::new(None),
-        }
-    }
-
-    /// Release the active-turn slot if it still holds `turn`. Every path
-    /// that ends or abandons a turn must reach this regardless of whether
-    /// the chat's record could be read or written: a slot that outlives its
-    /// turn queues every later prompt forever and refuses `/new` (#151).
-    fn release_if_current(&self, turn: &Arc<ActiveTurn>) {
-        let mut active = self.active.lock().expect("Telegram active-turn lock");
-        if active
-            .as_ref()
-            .is_some_and(|candidate| Arc::ptr_eq(candidate, turn))
-        {
-            *active = None;
-        }
-    }
-}
+/// One chat's process-local state. The shared map keys it by the chat id in
+/// decimal — the same string that names the chat's record file.
+type ChatState = ConversationState<ProgressMessage>;
 
 /// The outcome of the most recent poll, so the health document can report
 /// *serving* rather than merely *running*.
@@ -212,7 +183,7 @@ impl HealthFile {
     fn write(
         &self,
         conversations: &ConversationStore,
-        chats: &Mutex<HashMap<i64, Arc<ChatState>>>,
+        chats: &Conversations<ProgressMessage>,
         last_poll_at: Option<&str>,
     ) -> Result<()> {
         let last_poll_at = {
@@ -226,30 +197,16 @@ impl HealthFile {
             current.clone()
         };
         let records = conversations.load_all()?;
-        let states = chats.lock().expect("Telegram chat map lock");
-        let mut active_turn_count = 0_u64;
-        let mut waiting_for_turn = 0_u64;
-        let mut oldest_active = None::<std::time::Duration>;
-        let mut queued_counts = BTreeMap::new();
-        for record in records {
-            let active = states
-                .get(&record.chat_id)
-                .and_then(|state| state.active.lock().ok())
-                .and_then(|active| active.as_ref().cloned())
-                .filter(|active| !active.completed.load(Ordering::Acquire));
-            if let Some(active) = &active {
-                let age = active.started_at.elapsed();
-                oldest_active =
-                    Some(oldest_active.map_or(age, |oldest: std::time::Duration| oldest.max(age)));
-            }
-            if active.is_some() || record.turn_active {
-                active_turn_count = active_turn_count.saturating_add(1);
-            }
-            let queued = record.follow_up_queue.len();
-            waiting_for_turn = waiting_for_turn.saturating_add(queued as u64);
-            queued_counts.insert(record.chat_id.to_string(), queued);
-        }
-        drop(states);
+        let crate::channel::conversation::Workload {
+            active_turn_count,
+            waiting_for_turn,
+            oldest_active,
+            queued_counts,
+        } = chats.workload(records.into_iter().map(|record| RecordLoad {
+            key: ConversationKey::from(record.chat_id),
+            turn_active: record.turn_active,
+            queued: record.follow_up_queue.len(),
+        }));
         let (last_ok_at, last_error_at, consecutive_failures) = {
             let poll = self.poll.lock().expect("Telegram health poll lock");
             (
@@ -329,7 +286,7 @@ struct ServiceInner {
     settings: RunSettings,
     runner: Arc<InProcessRunner>,
     health: HealthFile,
-    chats: Mutex<HashMap<i64, Arc<ChatState>>>,
+    chats: Conversations<ProgressMessage>,
     startup_recovered: tokio::sync::OnceCell<()>,
 }
 
@@ -366,7 +323,7 @@ impl TelegramService {
             settings,
             runner,
             health: HealthFile::new(&data_dir),
-            chats: Mutex::new(HashMap::new()),
+            chats: Conversations::new(),
             startup_recovered: tokio::sync::OnceCell::const_new(),
         };
         let service = Self {
@@ -377,11 +334,7 @@ impl TelegramService {
     }
 
     fn chat(&self, chat_id: i64) -> Arc<ChatState> {
-        let mut chats = self.inner.chats.lock().expect("Telegram chat map lock");
-        chats
-            .entry(chat_id)
-            .or_insert_with(|| Arc::new(ChatState::new()))
-            .clone()
+        self.inner.chats.state(ConversationKey::from(chat_id))
     }
 
     fn refresh_health(&self, last_poll_at: Option<&str>) -> Result<()> {
@@ -446,35 +399,13 @@ impl TelegramService {
     /// `ActiveTurn::completed`, so this polls that flag rather than joining:
     /// a turn wedged in a tool call must not make the drain itself unbounded.
     pub async fn drain(&self, budget: Duration) -> DrainReport {
-        let active: Vec<Arc<ActiveTurn>> = {
-            let chats = self.inner.chats.lock().expect("Telegram chat map lock");
-            chats
-                .values()
-                .filter_map(|state| state.active.lock().ok()?.as_ref().cloned())
-                .filter(|turn| turn.is_running())
-                .collect()
-        };
-        let started_with = active.len();
-        for turn in &active {
-            // One interrupt per turn. `interrupt` records the cancellation
-            // reason and notifies; repeating it would not make a wedged tool
-            // return any sooner.
-            turn.interrupt();
-        }
-        let deadline = Instant::now() + budget;
-        while Instant::now() < deadline {
-            if active.iter().all(|turn| !turn.is_running()) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        let still_running = active.iter().filter(|turn| turn.is_running()).count();
+        let outcome = self.inner.chats.drain(budget).await;
         // Publish the final state so a `status` taken during teardown reflects
         // what actually happened rather than the last poll's picture.
         let _ = self.refresh_health(None);
         DrainReport {
-            started_with,
-            still_running,
+            started_with: outcome.started_with,
+            still_running: outcome.still_running,
         }
     }
 
@@ -1068,19 +999,11 @@ impl TelegramService {
                 .expect("Telegram active-turn lock")
                 .clone();
             if active.is_some() || !record.follow_up_queue.is_empty() {
-                if record.follow_up_queue.len() >= self.inner.settings.followup_cap {
-                    queue_reply = Some(format!(
-                        "Follow-up queue is full (maximum {}).",
-                        self.inner.settings.followup_cap
-                    ));
-                } else {
-                    record.follow_up_queue.push(prompt);
-                    queue_reply = Some(format!(
-                        "Follow-up queued ({}/{}).",
-                        record.follow_up_queue.len(),
-                        self.inner.settings.followup_cap
-                    ));
-                }
+                queue_reply = Some(queue_follow_up(
+                    &mut record.follow_up_queue,
+                    prompt,
+                    self.inner.settings.followup_cap,
+                ));
                 self.save_record(&record)?;
                 prepared = None;
             } else if record.active_task.is_some() {
@@ -1118,7 +1041,15 @@ impl TelegramService {
         record: &mut ConversationRecord,
         prompt: String,
     ) -> Result<PreparedTurn> {
-        self.prepare_turn_with_task(state, record, prompt, None)
+        turn::prepare_turn(
+            &self.inner.runner,
+            &self.inner.settings,
+            state,
+            record,
+            prompt,
+            None,
+            ProgressMessage::default(),
+        )
     }
 
     fn prepare_long_task_turn(
@@ -1127,17 +1058,14 @@ impl TelegramService {
         record: &mut ConversationRecord,
         prompt: String,
     ) -> Result<PreparedTurn> {
-        let task = crate::runtime::LongTaskRun {
-            limits: self.inner.settings.task_limits,
-            explicit_limits: 0,
-            resume: false,
-            follow_up: false,
-            pause_after_stage: None,
-        };
-        let prepared = self.prepare_turn_with_task(state, record, prompt, Some(task))?;
-        let started_at = crate::session::now();
-        record.mark_long_task_active(prepared.session_id.clone(), started_at);
-        Ok(prepared)
+        turn::prepare_long_task_turn(
+            &self.inner.runner,
+            &self.inner.settings,
+            state,
+            record,
+            prompt,
+            ProgressMessage::default(),
+        )
     }
 
     fn prepare_resume_turn(
@@ -1150,72 +1078,13 @@ impl TelegramService {
             task.kind == "long_task",
             "Telegram active task kind is invalid"
         );
-        let long_task = crate::runtime::LongTaskRun {
-            limits: self.inner.settings.task_limits,
-            explicit_limits: 0,
-            resume: true,
-            follow_up: false,
-            pause_after_stage: None,
-        };
-        let model = record
-            .model
-            .clone()
-            .unwrap_or_else(|| self.inner.settings.default_model.clone());
-        let effort = record.effort.clone();
-        record.provider = Some(self.inner.settings.provider.clone());
-        record.model = Some(model.clone());
-        record.session_pointer = Some(task.session_pointer.clone());
-        record.mark_turn_active();
-        let active = ActiveTurn::new(
-            task.session_pointer.clone(),
-            true,
+        Ok(turn::prepare_resume_turn(
+            &self.inner.settings,
+            state,
+            record,
+            task.session_pointer,
             ProgressMessage::default(),
-        );
-        *state.active.lock().expect("Telegram active-turn lock") = Some(Arc::clone(&active));
-        Ok(PreparedTurn {
-            active,
-            session_id: task.session_pointer,
-            model,
-            effort,
-            prompt: String::new(),
-            long_task: Some(long_task),
-        })
-    }
-
-    fn prepare_turn_with_task(
-        &self,
-        state: &Arc<ChatState>,
-        record: &mut ConversationRecord,
-        prompt: String,
-        long_task: Option<crate::runtime::LongTaskRun>,
-    ) -> Result<PreparedTurn> {
-        let session_id = match record.session_pointer.clone() {
-            Some(session_id) => session_id,
-            None => self.inner.runner.new_session()?,
-        };
-        let model = record
-            .model
-            .clone()
-            .unwrap_or_else(|| self.inner.settings.default_model.clone());
-        let effort = record.effort.clone();
-        record.provider = Some(self.inner.settings.provider.clone());
-        record.model = Some(model.clone());
-        record.session_pointer = Some(session_id.clone());
-        record.mark_turn_active();
-        let active = ActiveTurn::new(
-            session_id.clone(),
-            long_task.is_some(),
-            ProgressMessage::default(),
-        );
-        *state.active.lock().expect("Telegram active-turn lock") = Some(Arc::clone(&active));
-        Ok(PreparedTurn {
-            active,
-            session_id,
-            model,
-            effort,
-            prompt,
-            long_task,
-        })
+        ))
     }
 
     async fn launch_turn(

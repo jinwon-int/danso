@@ -1,5 +1,5 @@
 pub use crate::channel::UsageRecord;
-use crate::channel::validate_usage;
+use crate::channel::{turn::TurnRecord, validate_usage};
 
 use super::{client::Update, ensure_private_dir};
 use anyhow::{Context, Result, ensure};
@@ -233,6 +233,33 @@ impl ConversationRecord {
             self.previous_sessions.truncate(MAX_PREVIOUS_SESSIONS);
         }
         Some(previous)
+    }
+}
+
+/// What the shared turn admission (`channel::turn`) reads and writes here.
+/// The field order of `begin_turn` is the order the service used inline.
+impl TurnRecord for ConversationRecord {
+    fn session_pointer(&self) -> Option<&str> {
+        self.session_pointer.as_deref()
+    }
+
+    fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
+    fn effort(&self) -> Option<&str> {
+        self.effort.as_deref()
+    }
+
+    fn begin_turn(&mut self, provider: &str, model: &str, session_id: &str) {
+        self.provider = Some(provider.to_string());
+        self.model = Some(model.to_string());
+        self.session_pointer = Some(session_id.to_string());
+        self.mark_turn_active();
+    }
+
+    fn start_long_task(&mut self, session_pointer: String, started_at: String) {
+        self.mark_long_task_active(session_pointer, started_at);
     }
 }
 

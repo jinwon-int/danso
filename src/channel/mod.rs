@@ -1,6 +1,7 @@
 //! What every chat channel shares (#213 ①): run settings, the in-process
 //! turn runner, the command surface, the state of a turn in flight, the
-//! private data-directory rule and per-turn usage counters.
+//! per-conversation state keyed by an opaque string, the private
+//! data-directory rule and per-turn usage counters.
 //!
 //! Telegram is the first adapter (`crate::telegram`); the second is Hande
 //! (#213, as rescoped on 2026-11-27). Nothing here talks to a channel API: a
@@ -10,6 +11,7 @@
 //! the Telegram service changed no message Telegram prints.
 
 pub(crate) mod commands;
+pub(crate) mod conversation;
 pub(crate) mod runner;
 pub(crate) mod settings;
 pub(crate) mod turn;
