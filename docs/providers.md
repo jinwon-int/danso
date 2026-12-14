@@ -59,8 +59,12 @@ target/debug/danso --provider glm --model YOUR_GLM_MODEL \
 `https://api.z.ai/api/paas/v4`, `coding` → `https://api.z.ai/api/coding/paas/v4`.
 An explicit `DANSO_GLM_BASE_URL` wins, but when both are set and disagree the
 invocation fails closed as a configuration error. `--glm-thinking
-<enabled|disabled>` (env `DANSO_GLM_THINKING`, default `enabled`) toggles the
-GLM `thinking` body field.
+<enabled|disabled|omit>` (env `DANSO_GLM_THINKING`, default `enabled`) toggles the
+GLM `thinking` body field. `omit` sends no `thinking` field at all: use it with
+an explicit `DANSO_GLM_BASE_URL` for an OpenAI-compatible host that serves GLM
+models but rejects Z.AI's vendor extension (Venice answers HTTP 400
+`unrecognized_keys: thinking`). Reasoning is then steered by
+`--reasoning-effort` alone, using the values that host accepts.
 
 `DANSO_GLM_VOLATILE=<head|tail>` (default `head`; issue #217) places the
 per-request budget guidance (`remaining=N`). `head` keeps today's single
@@ -145,7 +149,7 @@ model. Extra arguments are forwarded, so a later `--model` in argv wins.
 - GLM uses streaming Chat Completions with the configured output-token cap
   (default 16384, `--max-output-tokens`), `stream_options.include_usage`, and
   `thinking: {type: "enabled"|"disabled", clear_thinking: false}`
-  (`--glm-thinking`; issue #70 A). This targets the GLM-4.5+
+  (`--glm-thinking`; issue #70 A; `omit` leaves the field out). This targets the GLM-4.5+
   thinking/tool-capable protocol. Returned `reasoning_content` is stored in
   `dansoGlmReasoning` and forwarded verbatim. It is not rendered as final text.
   Tool arguments accept both JSON strings and the object form shown in Z.AI's

@@ -198,7 +198,7 @@ pub struct Provider {
     pub base_url: Option<String>,
     /// GLM endpoint preset: `general` or `coding`.
     pub endpoint: Option<String>,
-    /// GLM thinking toggle: `enabled` or `disabled`.
+    /// GLM thinking toggle: `enabled`, `disabled` or `omit`.
     pub thinking: Option<String>,
     pub retries: Option<u32>,
     pub timeout_seconds: Option<u64>,
@@ -376,7 +376,7 @@ impl Config {
         one_of(
             "provider.thinking",
             self.provider.thinking.as_deref(),
-            &["enabled", "disabled"],
+            &["enabled", "disabled", "omit"],
         )?;
         if let Some(url) = &self.provider.base_url {
             ensure!(

@@ -8,11 +8,23 @@ use serde_json::{Value, json};
 pub const GLM_GENERAL_BASE_URL: &str = "https://api.z.ai/api/paas/v4";
 pub const GLM_CODING_BASE_URL: &str = "https://api.z.ai/api/coding/paas/v4";
 
+/// The GLM `thinking` body field (issue #70 A). `Omit` sends no field at all:
+/// OpenAI-compatible hosts that serve GLM models (Venice, for one) reject
+/// Z.AI's vendor extension with HTTP 400 `unrecognized_keys: thinking`, while
+/// the rest of the request (tools, `reasoning_effort`, `stream_options`,
+/// `reasoning_content` history) is accepted unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Thinking {
+    Enabled,
+    Disabled,
+    Omit,
+}
+
 /// Resolve the thinking toggle (issue #70 A): explicit flag first, then
 /// `DANSO_GLM_THINKING`, then enabled. Anything other than
-/// enabled|disabled is a configuration error, never a silent default.
-pub fn resolve_thinking(flag: Option<&str>) -> Result<bool> {
-    let from_env = || -> Result<Option<bool>> {
+/// enabled|disabled|omit is a configuration error, never a silent default.
+pub fn resolve_thinking(flag: Option<&str>) -> Result<Thinking> {
+    let from_env = || -> Result<Option<Thinking>> {
         let Some(raw) = std::env::var_os("DANSO_GLM_THINKING") else {
             return Ok(None);
         };
@@ -24,16 +36,17 @@ pub fn resolve_thinking(flag: Option<&str>) -> Result<bool> {
     };
     match flag {
         Some(flag) => parse_thinking(flag),
-        None => Ok(from_env()?.unwrap_or(true)),
+        None => Ok(from_env()?.unwrap_or(Thinking::Enabled)),
     }
 }
 
-fn parse_thinking(value: &str) -> Result<bool> {
-    ensure!(
-        matches!(value, "enabled" | "disabled"),
-        "GLM thinking must be enabled or disabled"
-    );
-    Ok(value == "enabled")
+fn parse_thinking(value: &str) -> Result<Thinking> {
+    match value {
+        "enabled" => Ok(Thinking::Enabled),
+        "disabled" => Ok(Thinking::Disabled),
+        "omit" => Ok(Thinking::Omit),
+        _ => bail!("GLM thinking must be enabled, disabled or omit"),
+    }
 }
 
 /// Where the volatile half of the system split goes (issue #217, the
@@ -107,7 +120,7 @@ pub struct Glm {
     model: String,
     effort: Option<String>,
     max_output_tokens: u32,
-    thinking: bool,
+    thinking: Thinking,
     request_budget_bytes: usize,
     volatile: VolatilePlacement,
 }
@@ -119,7 +132,7 @@ impl Glm {
             base,
             effort,
             super::MAX_OUTPUT_TOKENS_DEFAULT,
-            true,
+            Thinking::Enabled,
             180,
         )
     }
@@ -130,7 +143,7 @@ impl Glm {
         base: &str,
         effort: Option<String>,
         max_output_tokens: u32,
-        thinking: bool,
+        thinking: Thinking,
         timeout_seconds: u64,
     ) -> Result<Self> {
         let request_budget_bytes = super::effective_request_budget("glm", &model);
@@ -184,7 +197,16 @@ impl Glm {
             })
             .collect();
         let mut body = json!({"model":self.model,"messages":messages,"tools":tools,"stream":true,"stream_options":{"include_usage":true},
-            "max_tokens":self.max_output_tokens,"thinking":{"type":if self.thinking {"enabled"} else {"disabled"},"clear_thinking":false}});
+            "max_tokens":self.max_output_tokens});
+        match self.thinking {
+            Thinking::Enabled => {
+                body["thinking"] = json!({"type":"enabled","clear_thinking":false})
+            }
+            Thinking::Disabled => {
+                body["thinking"] = json!({"type":"disabled","clear_thinking":false})
+            }
+            Thinking::Omit => {}
+        }
         if let Some(effort) = &self.effort {
             body["reasoning_effort"] = json!(effort);
         }
@@ -512,15 +534,32 @@ mod tests {
         // SAFETY(unsafe): this test binary's only reader/writer of
         // DANSO_GLM_THINKING; single test owns the process-global variable.
         unsafe { std::env::remove_var("DANSO_GLM_THINKING") };
-        assert!(resolve_thinking(None).unwrap());
-        assert!(!resolve_thinking(Some("disabled")).unwrap());
-        assert!(resolve_thinking(Some("enabled")).unwrap());
+        assert_eq!(resolve_thinking(None).unwrap(), Thinking::Enabled);
+        assert_eq!(
+            resolve_thinking(Some("disabled")).unwrap(),
+            Thinking::Disabled
+        );
+        assert_eq!(
+            resolve_thinking(Some("enabled")).unwrap(),
+            Thinking::Enabled
+        );
+        assert_eq!(resolve_thinking(Some("omit")).unwrap(), Thinking::Omit);
         unsafe { std::env::set_var("DANSO_GLM_THINKING", "disabled") };
-        assert!(!resolve_thinking(None).unwrap());
+        assert_eq!(resolve_thinking(None).unwrap(), Thinking::Disabled);
         // Explicit flag wins over the environment.
-        assert!(resolve_thinking(Some("enabled")).unwrap());
+        assert_eq!(
+            resolve_thinking(Some("enabled")).unwrap(),
+            Thinking::Enabled
+        );
+        unsafe { std::env::set_var("DANSO_GLM_THINKING", " omit ") };
+        assert_eq!(resolve_thinking(None).unwrap(), Thinking::Omit);
         unsafe { std::env::set_var("DANSO_GLM_THINKING", "true") };
         assert!(resolve_thinking(None).is_err());
+        unsafe { std::env::set_var("DANSO_GLM_THINKING", "none") };
+        assert!(
+            resolve_thinking(None).is_err(),
+            "only the three names are accepted"
+        );
         unsafe { std::env::remove_var("DANSO_GLM_THINKING") };
         assert!(resolve_thinking(Some("true")).is_err());
     }
@@ -559,12 +598,12 @@ mod tests {
 
     #[test]
     fn body_reflects_thinking_toggle() {
-        let build = |thinking: bool| {
+        let build = |thinking: Thinking| {
             Glm::new_with_timeout(
                 "m".into(),
                 "k".into(),
                 GLM_GENERAL_BASE_URL,
-                None,
+                Some("high".into()),
                 4096,
                 thinking,
                 60,
@@ -577,10 +616,27 @@ mod tests {
             })
             .unwrap()
         };
-        assert_eq!(build(true)["thinking"]["type"], json!("enabled"));
-        assert_eq!(build(false)["thinking"]["type"], json!("disabled"));
-        assert_eq!(build(false)["thinking"]["clear_thinking"], json!(false));
-        assert_eq!(build(false)["max_tokens"], json!(4096));
+        assert_eq!(
+            build(Thinking::Enabled)["thinking"]["type"],
+            json!("enabled")
+        );
+        assert_eq!(
+            build(Thinking::Disabled)["thinking"]["type"],
+            json!("disabled")
+        );
+        assert_eq!(
+            build(Thinking::Disabled)["thinking"]["clear_thinking"],
+            json!(false)
+        );
+        assert_eq!(build(Thinking::Disabled)["max_tokens"], json!(4096));
+        // `omit` drops the vendor field only; everything else is unchanged.
+        let omitted = build(Thinking::Omit);
+        assert!(omitted.get("thinking").is_none(), "{omitted}");
+        let mut enabled = build(Thinking::Enabled);
+        enabled.as_object_mut().unwrap().remove("thinking");
+        assert_eq!(omitted, enabled);
+        assert_eq!(omitted["reasoning_effort"], json!("high"));
+        assert_eq!(omitted["stream_options"]["include_usage"], json!(true));
     }
 
     #[test]
@@ -615,7 +671,7 @@ mod tests {
             GLM_GENERAL_BASE_URL,
             None,
             4096,
-            true,
+            Thinking::Enabled,
             60,
         )
         .unwrap();

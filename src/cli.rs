@@ -139,8 +139,10 @@ pub struct Args {
     /// max_tokens, OpenAI max_output_tokens, GLM max_tokens.
     #[arg(long, value_parser = clap::value_parser!(u32))]
     pub max_output_tokens: Option<u32>,
-    /// GLM thinking toggle: enabled | disabled (default enabled; issue #70 A).
-    #[arg(long, value_parser = ["enabled", "disabled"])]
+    /// GLM thinking toggle: enabled | disabled | omit (default enabled; issue
+    /// #70 A). `omit` sends no `thinking` field, for OpenAI-compatible GLM
+    /// hosts that reject Z.AI's vendor extension.
+    #[arg(long, value_parser = ["enabled", "disabled", "omit"])]
     pub glm_thinking: Option<String>,
     /// GLM endpoint preset: general | coding (default general; issue #70 B).
     /// An explicit DANSO_GLM_BASE_URL wins but must not contradict the preset.
