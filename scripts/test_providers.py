@@ -184,6 +184,8 @@ class Fixture(unittest.TestCase):
         self.headers = []
         self.paths = []
         self.retry_after = None
+        # (name, value) pairs added to every response, repeats allowed.
+        self.extra_headers = []
         self.error_body_delay = 0
         self.stream_delay = 0
         # Which requests have begun streaming, by their index in `requests`.
@@ -225,6 +227,8 @@ class Fixture(unittest.TestCase):
                     self.send_header('Location', f'http://127.0.0.1:{owner.server.server_port}/redirected')
                 if owner.retry_after is not None:
                     self.send_header('Retry-After', owner.retry_after)
+                for name, value in owner.extra_headers:
+                    self.send_header(name, value)
                 if stream:
                     self.send_header('Content-Type', 'text/event-stream')
                 self.send_header('Content-Length', str(len(data)))
@@ -736,6 +740,66 @@ class Providers(Fixture):
         p = self.run_cli('glm', '--provider-retries', '1')
         self.assertEqual(p.returncode, 3, p.stderr)
         self.assertEqual(len(self.requests), before + 3)
+
+    def test_glm_compatible_limit_headers_classify_429_beside_pinned_http_record(self):
+        """#252: an OpenAI-compatible GLM host (Venice) answers 429 with a
+        prose-only body, so only its numeric x-ratelimit-* headers can tell
+        our key's limit from provider overload. The pinned DANSO_HTTP v1
+        record is unchanged; DANSO_HTTP_LIMITS carries the allowlisted
+        integers and the scope. No prose, request id or other header prints."""
+        overloaded = {'error': 'The model is currently overloaded. Please try again later.',
+                      'venice_request_id': 'SENSITIVE_ID'}
+        roomy = [('x-ratelimit-remaining-requests', '195'),
+                 ('x-ratelimit-remaining-tokens', '3900000'),
+                 ('x-ratelimit-reset-requests', '1797470497865'),
+                 ('x-ratelimit-remaining', '48'),
+                 ('x-ratelimit-limit-requests', '200'),
+                 ('x-venice-secret', 'SENSITIVE_HEADER')]
+        cases = (
+            (429, roomy, 'provider', 195, 3900000, 1797470497865, 48),
+            (429, [('x-ratelimit-remaining-requests', '0'),
+                   ('x-ratelimit-remaining-tokens', '3900000')], 'key', 0, 3900000, None, None),
+            (429, [('x-ratelimit-remaining', '0')], 'key', None, None, None, 0),
+            # Non-integer and repeated values are dropped, never echoed.
+            (429, [('x-ratelimit-remaining-requests', 'SENSITIVE_HEADER'),
+                   ('x-ratelimit-remaining-tokens', '7'),
+                   ('x-ratelimit-remaining-tokens', '0')], 'unknown', None, None, None, None),
+            (429, [], 'unknown', None, None, None, None),
+            # Only a 429 is classified; a 503 keeps the headers alone.
+            (503, roomy, None, 195, 3900000, 1797470497865, 48),
+        )
+        self.retry_after = '30'
+        for status, headers, scope, requests, tokens, reset, budget in cases:
+            with self.subTest(status=status, scope=scope, headers=headers):
+                self.extra_headers = headers
+                self.responses.append((status, overloaded))
+                p = self.run_cli('glm', '--provider-retries', '0')
+                self.assertEqual(p.returncode, 3, p.stderr)
+                for marker in ('SENSITIVE_ID', 'SENSITIVE_HEADER', 'overloaded'):
+                    self.assertNotIn(marker, p.stderr)
+                http = [json.loads(line.split('=', 1)[1]) for line in p.stderr.splitlines()
+                        if line.startswith('DANSO_HTTP=')]
+                self.assertEqual(http, [{'version': 1, 'provider': 'zai', 'http_status': status,
+                                         'provider_code': None, 'retry_after_seconds': 30}])
+                limits = [json.loads(line.split('=', 1)[1]) for line in p.stderr.splitlines()
+                          if line.startswith('DANSO_HTTP_LIMITS=')]
+                self.assertEqual(limits, [{'version': 1, 'provider': 'glm-compatible',
+                                           'http_status': status, 'rate_limit_scope': scope,
+                                           'remaining_requests': requests, 'remaining_tokens': tokens,
+                                           'reset_requests': reset, 'remaining_error_budget': budget}])
+        # The SSE ingestion path attaches the same records.
+        self.extra_headers = roomy
+        self.responses.append((429, overloaded))
+        p = self.run_cli('glm', '--provider-retries', '0', env=self.streaming_env('glm'))
+        self.assertEqual(p.returncode, 3, p.stderr)
+        limits = [json.loads(line.split('=', 1)[1]) for line in p.stderr.splitlines()
+                  if line.startswith('DANSO_HTTP_LIMITS=')]
+        self.assertEqual([r['rate_limit_scope'] for r in limits], ['provider'])
+        # Other providers never emit either record.
+        self.responses.append((429, overloaded))
+        p = self.run_cli('openai', '--provider-retries', '0')
+        self.assertEqual(p.returncode, 3, p.stderr)
+        self.assertNotIn('DANSO_HTTP', p.stderr)
 
     def test_glm_thinking_toggle_length_diagnosis_and_endpoint_conflicts(self):
         # Default body keeps thinking enabled (issue #70 A).

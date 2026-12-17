@@ -451,6 +451,10 @@ not the retry scheduler's capped delay. No prose, URL or credential is emitted.
 Retry counts, scheduling, journal transitions and replay policy are unchanged.
 Old consumers may ignore this optional record; update CCC before the native binary
 to display it. See https://docs.z.ai/api-reference/api-code for code meanings.
+The record's shape is pinned: `provider` stays `"zai"` for every GLM-lane host,
+including an OpenAI-compatible one behind `DANSO_GLM_BASE_URL`, because
+consumers accept only this exact key set and value. The host family is in
+`DANSO_HTTP_LIMITS` (below).
 
 Quota/subscription 429s fail closed on the first response (#180 part 2). The
 official table classifies 1113 (no resource package), 1308 (usage-limit
@@ -499,3 +503,48 @@ Rules of thumb:
 - One shared key across nodes means one shared quota. When a quota code
   appears, check the same time window on the other nodes before assuming a
   per-node problem.
+
+### GLM-lane rate-limit headers (`DANSO_HTTP_LIMITS`)
+
+An OpenAI-compatible GLM host such as Venice answers a 429 with a prose-only
+body (`{"error": "<text>"}`) and no machine-readable code, and its documented
+429 causes — our key's request/token limit, the per-key failed-request
+budget, and model overload — share one status (#252). Every final GLM HTTP
+failure that emits `DANSO_HTTP` therefore also emits one line built only from
+allowlisted numeric headers:
+
+`DANSO_HTTP_LIMITS={"version":1,"provider":"glm-compatible","http_status":429,"rate_limit_scope":"provider","remaining_requests":195,"remaining_tokens":3900000,"reset_requests":1797470497865,"remaining_error_budget":48}`
+
+| Field | Source | Meaning |
+| --- | --- | --- |
+| `provider` | request host | `zai` for `api.z.ai` (both endpoint presets), `glm-compatible` for any other host |
+| `remaining_requests` | `x-ratelimit-remaining-requests` | requests left in the key's window |
+| `remaining_tokens` | `x-ratelimit-remaining-tokens` | tokens left in the key's minute |
+| `reset_requests` | `x-ratelimit-reset-requests` | passed through as sent, not interpreted (Venice documents a Unix timestamp in milliseconds) |
+| `remaining_error_budget` | `x-ratelimit-remaining` | failed requests left in the key's 30-second window |
+| `rate_limit_scope` | the above, or a Z.AI code | 429 only, `null` otherwise; see below |
+
+Each header is accepted only once and only as ASCII digits: counters up to
+10^12, the reset value up to 10^14. Absent, repeated, signed, fractional or
+oversized values become `null`. No other header, no body text and no request
+id is printed. Retry counts and scheduling are unchanged.
+
+`rate_limit_scope` for a 429:
+
+- `key` — our side. A counter above is `0`, or Z.AI returned 1302 or any
+  quota/account code from the table above.
+- `provider` — the host refused while our key still had room. Both
+  `remaining_requests` and `remaining_tokens` are present and non-zero (and
+  the error budget is not `0`), or Z.AI returned 1305.
+- `unknown` — anything else: no headers, only one of the two counters, or a
+  Z.AI 429 without a documented code. One counter alone cannot rule out the
+  other one running out.
+
+This is a hint from what the host reported, not proof. A request larger than
+the tokens still remaining can be refused while `remaining_tokens` is
+non-zero, which reads as `provider`. Whether Venice attaches the counters to
+an overload 429 at all is not documented; if it does not, those failures read
+as `unknown`.
+
+`DANSO_HTTP_LIMITS` is a separate optional record so the pinned `DANSO_HTTP`
+v1 shape does not change. Consumers that do not know it ignore it.
