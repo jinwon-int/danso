@@ -818,6 +818,7 @@ fn main() {
                         }
                         if let Some(diagnostic) = e.chain().find_map(|cause| cause.downcast_ref::<danso::provider::http_diagnostic::HttpDiagnostic>()) {
                             eprintln!("DANSO_HTTP={}", serde_json::to_string(diagnostic).expect("fixed diagnostic"));
+                            eprintln!("DANSO_HTTP_LIMITS={}", serde_json::to_string(&diagnostic.limits).expect("fixed diagnostic"));
                         }
                         code
                     },
