@@ -336,15 +336,24 @@ fn run_turn(
         .with_context(|| format!("could not start {label} turn runtime"))?;
     let mut usage = crate::usage::Usage::default();
     let mut sink = TurnSink::new(progress, label);
+    let mut abandoned = None;
     let result = runtime.block_on(async {
         tokio::select! {
             biased;
-            _ = cancel.notified() => Err(anyhow::anyhow!("{label} turn cancelled")),
+            _ = cancel.notified() => {
+                abandoned = Some("cancelled");
+                Err(anyhow::anyhow!("{label} turn cancelled"))
+            }
             result = tokio::time::timeout(
                 Duration::from_secs(config.timeout_seconds),
                 crate::app::run(&config, &mut sink, &mut usage),
             ) => match result {
-                Ok(result) => result,
+                Ok(result) => {
+                    if result.is_err() {
+                        abandoned = Some("failed");
+                    }
+                    result
+                }
                 Err(_) => {
                     if let Some(reason) = &config.cancellation_reason {
                         let _ = reason.compare_exchange(
@@ -354,12 +363,24 @@ fn run_turn(
                             Ordering::Acquire,
                         );
                     }
+                    abandoned = Some("timed_out");
                     Err(anyhow::anyhow!("{label} turn timed out"))
                 }
             },
         }
     });
     let paused = sink.paused();
+    // #254: a turn that ended without an answer must not come back with the
+    // next request. The run's session was dropped with its future, so the
+    // journal is free again; long tasks keep their own interrupt ledger.
+    if let Some(outcome) = abandoned
+        && !paused
+        && config.long_task.is_none()
+        && crate::session::Session::mark_abandoned_turn(&config.session, &config.cwd, outcome)
+            .is_err()
+    {
+        eprintln!("{label}: the abandoned turn could not be recorded");
+    }
     if !paused {
         result?;
     }

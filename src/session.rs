@@ -11,6 +11,13 @@ use std::{
     path::Path,
 };
 
+/// #254: a turn that ended without an answer (cancelled, failed or timed
+/// out). Its request and the turn's partial records stay in the journal but
+/// leave later context, so the next turn does not pick the stopped request
+/// up again. Written only between fully settled tool operations.
+pub const TURN_ABANDONED: &str = "danso.turn.abandoned.v1";
+pub const ABANDONED_OUTCOMES: [&str; 3] = ["cancelled", "failed", "timed_out"];
+
 pub fn now() -> String {
     danso_ops::clock::now().to_rfc3339_opts(danso_ops::clock::SecondsFormat::Millis, true)
 }
@@ -254,6 +261,48 @@ impl Session {
         Ok(messages)
     }
 
+    /// #254: record that the latest turn request ended without an answer.
+    /// Returns whether a record was written. The journal is left as it is
+    /// when it has no open request (none yet, already answered or already
+    /// marked) or when a tool operation is unresolved: that journal stays
+    /// behind the manual recovery gate instead.
+    pub fn mark_abandoned_turn(path: &Path, cwd: &Path, outcome: &str) -> Result<bool> {
+        ensure!(
+            ABANDONED_OUTCOMES.contains(&outcome),
+            "invalid abandoned-turn outcome"
+        );
+        // Never create a journal here: a turn that failed before its
+        // session existed has nothing to mark.
+        if !std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+            return Ok(false);
+        }
+        let mut session = Self::open(path, cwd)?;
+        if session.scan()?.1.complete().is_err() {
+            return Ok(false);
+        }
+        let mut open_request: Option<Value> = None;
+        for entry in &session.entries[1..] {
+            match entry["type"].as_str() {
+                Some("message") => {
+                    let message = &entry["message"];
+                    if is_turn_request(message) {
+                        open_request = Some(entry["id"].clone());
+                    } else if is_final_answer(message) {
+                        open_request = None;
+                    }
+                }
+                Some("custom") if entry["customType"] == TURN_ABANDONED => open_request = None,
+                _ => {}
+            }
+        }
+        let Some(request) = open_request else {
+            return Ok(false);
+        };
+        session.append(json!({"type":"custom","customType":TURN_ABANDONED,"data":{
+            "version":1,"userEntryId":request,"outcome":outcome}}))?;
+        Ok(true)
+    }
+
     pub fn check_recovery(&self) -> Result<()> {
         // Validate the entire journal before attaching advice. A malformed
         // ledger must never be mistaken for a recoverable checkpoint.
@@ -290,6 +339,12 @@ impl Session {
         let mut prev = Value::Null;
         let mut messages = vec![];
         let mut latest_user: Option<(&Value, &Value)> = None;
+        // #254: the latest turn request, its position in `messages` (unknown
+        // once a checkpoint rewrote the context) and whether it was answered.
+        let mut request: Option<&Value> = None;
+        let mut request_index: Option<usize> = None;
+        let mut answered = false;
+        let mut abandoned: HashSet<&str> = HashSet::new();
         let mut recovery = Recovery::default();
         for e in &entries[1..] {
             ensure!(
@@ -303,7 +358,34 @@ impl Session {
                     if m["role"] == "user" {
                         latest_user = Some((&e["id"], m));
                     }
+                    if is_turn_request(m) {
+                        request = Some(&e["id"]);
+                        request_index = Some(messages.len());
+                        answered = false;
+                    } else if is_final_answer(m) {
+                        answered = true;
+                    }
                     messages.push(m.clone());
+                }
+                Some("custom") if e["customType"] == TURN_ABANDONED => {
+                    recovery.complete()?;
+                    let data = &e["data"];
+                    let id = request
+                        .and_then(Value::as_str)
+                        .context("abandoned turn lacks a user request")?;
+                    ensure!(
+                        data["version"] == 1
+                            && data["userEntryId"] == id
+                            && data["outcome"]
+                                .as_str()
+                                .is_some_and(|outcome| ABANDONED_OUTCOMES.contains(&outcome))
+                            && !answered,
+                        "invalid abandoned-turn record"
+                    );
+                    ensure!(abandoned.insert(id), "duplicate abandoned-turn record");
+                    if let Some(index) = request_index.take() {
+                        messages.truncate(index);
+                    }
                 }
                 Some("custom") if e["customType"] == "danso.operation.v1" => {
                     recovery.operation(&e["data"])?
@@ -325,6 +407,9 @@ impl Session {
                         crate::compaction::MAX_SUMMARY_BYTES,
                     )?;
                     messages = crate::compaction::checkpoint_messages(&data["summary"], &messages)?;
+                    // The checkpoint rewrote the context: the request's old
+                    // position no longer points at it.
+                    request_index = None;
                 }
                 Some("custom") if e["customType"] == crate::long_task::CUSTOM_TYPE => {
                     // The complete long-task ledger is validated below. Keeping
@@ -347,6 +432,19 @@ impl Session {
         crate::long_task::Ledger::from_records(&long_records, entries[0]["id"].as_str())?;
         Ok((messages, recovery))
     }
+}
+
+/// A user message that starts a turn: not the runtime's own continuation
+/// notice, which only extends the turn already running.
+fn is_turn_request(message: &Value) -> bool {
+    message["role"] == "user" && message["dansoContinuation"] != true
+}
+
+/// The assistant message that ends a turn with its answer: the same final
+/// text stops the runtime accepts (`stop`, or `length` without continuation).
+fn is_final_answer(message: &Value) -> bool {
+    message["role"] == "assistant"
+        && (message["stopReason"] == "stop" || message["stopReason"] == "length")
 }
 
 #[derive(Default)]
@@ -424,5 +522,102 @@ impl Recovery {
             "unresolved tool operation; manual recovery required (never automatically replayed)"
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user(text: &str) -> Value {
+        json!({"role":"user","content":text,"timestamp":0})
+    }
+
+    fn answer(text: &str) -> Value {
+        json!({"role":"assistant","content":[{"type":"text","text":text}],"stopReason":"stop"})
+    }
+
+    fn texts(session: &Session) -> Vec<String> {
+        session
+            .messages()
+            .expect("context")
+            .iter()
+            .map(|m| match &m["content"] {
+                Value::String(text) => text.clone(),
+                content => content[0]["text"].as_str().unwrap_or_default().to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_abandoned_request_leaves_the_next_turns_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        {
+            let mut session = Session::open(&path, dir.path()).unwrap();
+            session.message(user("first")).unwrap();
+            session.message(answer("first answer")).unwrap();
+            session.message(user("stopped request")).unwrap();
+        }
+        assert!(Session::mark_abandoned_turn(&path, dir.path(), "cancelled").unwrap());
+        let mut session = Session::open(&path, dir.path()).unwrap();
+        assert_eq!(texts(&session), ["first", "first answer"]);
+        session.message(user("next")).unwrap();
+        assert_eq!(texts(&session), ["first", "first answer", "next"]);
+        // The journal itself keeps every record.
+        assert!(
+            session
+                .entries
+                .iter()
+                .any(|e| e["message"]["content"] == "stopped request")
+        );
+    }
+
+    #[test]
+    fn an_answered_or_already_marked_request_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        {
+            let mut session = Session::open(&path, dir.path()).unwrap();
+            session.message(user("asked")).unwrap();
+            session.message(answer("answered")).unwrap();
+        }
+        assert!(!Session::mark_abandoned_turn(&path, dir.path(), "failed").unwrap());
+        {
+            let mut session = Session::open(&path, dir.path()).unwrap();
+            session.message(user("open")).unwrap();
+        }
+        assert!(Session::mark_abandoned_turn(&path, dir.path(), "failed").unwrap());
+        assert!(!Session::mark_abandoned_turn(&path, dir.path(), "timed_out").unwrap());
+        let session = Session::open(&path, dir.path()).unwrap();
+        let marks = session
+            .entries
+            .iter()
+            .filter(|e| e["customType"] == TURN_ABANDONED)
+            .count();
+        assert_eq!(marks, 1);
+        assert!(Session::mark_abandoned_turn(&path, dir.path(), "paused").is_err());
+    }
+
+    #[test]
+    fn a_marker_for_an_answered_request_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let mut session = Session::open(&path, dir.path()).unwrap();
+        let request = session.message(user("asked")).unwrap();
+        session.message(answer("answered")).unwrap();
+        session
+            .append(json!({"type":"custom","customType":TURN_ABANDONED,"data":{
+                "version":1,"userEntryId":request["id"],"outcome":"cancelled"}}))
+            .unwrap();
+        assert!(session.messages().is_err());
+    }
+
+    #[test]
+    fn a_missing_journal_is_not_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing.jsonl");
+        assert!(!Session::mark_abandoned_turn(&path, dir.path(), "cancelled").unwrap());
+        assert!(!path.exists());
     }
 }

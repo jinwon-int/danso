@@ -148,7 +148,8 @@ The service supports:
 - `/start` — greeting and access information.
 - `/new` — allocate a fresh session pointer for the chat.
 - `/stop` — cancel the active in-process turn; the journal is retained and
-  never replayed.
+  never replayed. The stopped request also leaves the next turn's context
+  (`danso.turn.abandoned.v1`, #254), as does the request of a failed turn.
 - `/model` — show the current model; `/model <name>` persists a per-chat
   override.
 - `/effort` — show the current effort; `/effort <value>` persists an override,
