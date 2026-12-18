@@ -427,6 +427,28 @@ fn record(root: &Path) -> Value {
     serde_json::from_slice(&bytes).expect("record JSON")
 }
 
+/// The `outcome`s of the abandoned-turn records (#254) in the conversation's
+/// current session journal, in order.
+fn abandoned_outcomes(root: &Path) -> Vec<String> {
+    let session = record(root)["session_pointer"]
+        .as_str()
+        .expect("session pointer")
+        .to_string();
+    let journal = fs::read_to_string(hande_dir(root).join(format!("journals/{session}.jsonl")))
+        .expect("session journal");
+    journal
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("journal entry"))
+        .filter(|entry| entry["customType"] == "danso.turn.abandoned.v1")
+        .map(|entry| {
+            entry["data"]["outcome"]
+                .as_str()
+                .expect("outcome")
+                .to_string()
+        })
+        .collect()
+}
+
 // ---------- the tests ----------
 
 #[tokio::test]
@@ -525,6 +547,16 @@ async fn a_second_turn_is_busy_and_cancel_ends_the_running_one_as_cancelled() {
     let next = bot.ask("t-3", "after the stop").await;
     assert_eq!(next["status"], "complete");
     assert_eq!(next["text"], "fixture answer");
+    // #254: the stopped request stays in the journal but not in the next
+    // turn's context, so the model does not take it up again.
+    let requests = provider.requests();
+    let last = requests.last().expect("the next turn reached the provider");
+    assert!(last.contains("after the stop"));
+    assert!(
+        !last.contains("a long question"),
+        "a cancelled request must not come back with the next turn"
+    );
+    assert_eq!(abandoned_outcomes(root.path()), ["cancelled"]);
 
     drop(bot);
     service.stop().await.expect("clean stop");
@@ -769,6 +801,15 @@ async fn a_failed_turn_is_a_normal_answer_and_the_responder_keeps_serving() {
     let next = bot.ask("t-2", "this one works").await;
     assert_eq!(next["status"], "complete");
     assert_eq!(next["text"], "fixture answer");
+    // #254: "no automatic replay" also holds for the next turn's context.
+    let requests = provider.requests();
+    let last = requests.last().expect("the next turn reached the provider");
+    assert!(last.contains("this one works"));
+    assert!(
+        !last.contains("this one fails"),
+        "a failed request must not come back with the next turn"
+    );
+    assert_eq!(abandoned_outcomes(root.path()), ["failed"]);
 
     drop(bot);
     service.stop().await.expect("clean stop");
