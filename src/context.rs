@@ -1,4 +1,5 @@
-use anyhow::{Context, Result, ensure};
+use crate::failure::{ContextDiagnostic, ContextStage};
+use anyhow::{Context, Error, Result, ensure};
 use serde::Deserialize;
 use std::{
     collections::HashSet,
@@ -55,6 +56,8 @@ pub struct ContextFiles {
     pub prompt: String,
     pub readable: Vec<PathBuf>,
     compact_prompt: Option<String>,
+    /// Bytes of the discovered instruction blocks at the start of `prompt`.
+    instructions_bytes: usize,
 }
 
 #[derive(Deserialize)]
@@ -79,20 +82,47 @@ impl ContextFiles {
         let fits = |prefix: &str| prefix.len().saturating_add(suffix.len()) <= CONTEXT_LIMIT;
         let prefix = if fits(&self.prompt) {
             &self.prompt
+        } else if let Some(compact) = self.compact_prompt.as_ref().filter(|p| fits(p)) {
+            compact
         } else {
-            self.compact_prompt
-                .as_ref()
-                .filter(|p| fits(p))
-                .context("instructions, skill names/locations and memory exceed 65536 bytes")?
+            // Report the smallest complete catalog form that was tried.
+            let (smallest, compact) = match &self.compact_prompt {
+                Some(compact) if compact.len() < self.prompt.len() => (compact, true),
+                _ => (&self.prompt, false),
+            };
+            return Err(Error::new(ContextDiagnostic::new(
+                ContextStage::Memory,
+                self.instructions_bytes,
+                smallest.len().saturating_sub(self.instructions_bytes),
+                compact,
+                suffix.len(),
+                "instructions, skill names/locations and memory exceed 65536 bytes",
+            )));
         };
         Ok(format!("{prefix}{suffix}"))
     }
 
+    /// Bytes of the smallest complete prefix [`Self::with_suffix`] can use:
+    /// the room left for memory and caller context is the limit minus this.
+    pub fn min_prefix_len(&self) -> usize {
+        self.compact_prompt
+            .as_ref()
+            .map_or(self.prompt.len(), |compact| {
+                compact.len().min(self.prompt.len())
+            })
+    }
+
     fn add(&mut self, text: &str) -> Result<()> {
-        ensure!(
-            self.prompt.len() + text.len() <= CONTEXT_LIMIT,
-            "bootstrap/skills context exceeds 65536 bytes"
-        );
+        if self.prompt.len() + text.len() > CONTEXT_LIMIT {
+            return Err(Error::new(ContextDiagnostic::new(
+                ContextStage::Instructions,
+                self.prompt.len() + text.len(),
+                0,
+                false,
+                0,
+                "bootstrap/skills context exceeds 65536 bytes",
+            )));
+        }
         self.prompt.push_str(text);
         Ok(())
     }
@@ -185,6 +215,7 @@ pub fn discover(cwd: &Path, home: &Path, trusted: bool) -> Result<ContextFiles> 
     for (root, root_md) in roots {
         skills(&root, root_md, &mut visited, &mut files, 0)?;
     }
+    out.instructions_bytes = out.prompt.len();
     let mut names = HashSet::new();
     const OPEN: &str = "\n<available_skills>\n";
     const CLOSE: &str = "</available_skills>\nRead the skill file before using its instructions.\n";
@@ -193,6 +224,8 @@ pub fn discover(cwd: &Path, home: &Path, trusted: bool) -> Result<ContextFiles> 
     let mut compact = out.prompt.clone();
     compact.push_str(OPEN);
     let mut compact_available = true;
+    // Full compact size even after the string is dropped, for the diagnostic.
+    let mut compact_bytes = compact.len();
     let mut full = Some(format!("{}{OPEN}", out.prompt));
     for path in files {
         if !seen.insert(path.clone()) {
@@ -227,10 +260,11 @@ pub fn discover(cwd: &Path, home: &Path, trusted: bool) -> Result<ContextFiles> 
         }
         let name = xml(&name);
         let location = xml(&path.display().to_string());
+        let compact_entry =
+            format!("<skill><name>{name}</name><location>{location}</location></skill>\n");
+        compact_bytes += compact_entry.len();
         if compact_available {
-            compact.push_str(&format!(
-                "<skill><name>{name}</name><location>{location}</location></skill>\n"
-            ));
+            compact.push_str(&compact_entry);
             if compact.len() + CLOSE.len() + NOTICE.len() > CONTEXT_LIMIT {
                 compact_available = false;
                 compact.clear();
@@ -249,6 +283,7 @@ pub fn discover(cwd: &Path, home: &Path, trusted: bool) -> Result<ContextFiles> 
         }
         out.readable.push(path);
     }
+    compact_bytes += CLOSE.len() + NOTICE.len();
     if compact_available {
         compact.push_str(CLOSE);
         compact.push_str(NOTICE);
@@ -256,16 +291,28 @@ pub fn discover(cwd: &Path, home: &Path, trusted: bool) -> Result<ContextFiles> 
     }
     if let Some(mut prompt) = full {
         prompt.push_str(CLOSE);
-        ensure!(
-            prompt.len() <= CONTEXT_LIMIT,
-            "bootstrap/skills context exceeds 65536 bytes"
-        );
+        if prompt.len() > CONTEXT_LIMIT {
+            return Err(Error::new(ContextDiagnostic::new(
+                ContextStage::Skills,
+                out.instructions_bytes,
+                prompt.len() - out.instructions_bytes,
+                false,
+                0,
+                "bootstrap/skills context exceeds 65536 bytes",
+            )));
+        }
         out.prompt = prompt;
     } else {
-        ensure!(
-            compact_available,
-            "instructions and skill names/locations exceed 65536 bytes"
-        );
+        if !compact_available {
+            return Err(Error::new(ContextDiagnostic::new(
+                ContextStage::Skills,
+                out.instructions_bytes,
+                compact_bytes - out.instructions_bytes,
+                true,
+                0,
+                "instructions and skill names/locations exceed 65536 bytes",
+            )));
+        }
         out.prompt = compact.clone();
     }
     out.compact_prompt = compact_available.then_some(compact);

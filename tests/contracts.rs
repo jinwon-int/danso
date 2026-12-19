@@ -281,3 +281,101 @@ fn context_budget_does_not_drop_instruction_only_context() {
     assert_eq!(ctx.with_suffix("").unwrap().len(), context::CONTEXT_LIMIT);
     assert!(ctx.with_suffix("x").is_err());
 }
+
+#[test]
+fn context_budget_refusals_carry_a_size_only_diagnostic() {
+    use danso::failure::{ContextStage, context_budget};
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let agents = home.join(".pi/agent/AGENTS.md");
+    put(&agents, "PRIVATE-INSTRUCTIONS");
+    for i in 0..97 {
+        put(
+            &home.join(format!(".pi/agent/skills/skill-{i:03}/SKILL.md")),
+            &format!(
+                "---\nname: private-skill-{i:03}\ndescription: {}\n---\nbody",
+                "d".repeat(400)
+            ),
+        );
+    }
+    // Memory stage: the smallest (compact) catalog plus the suffix is reported.
+    let ctx = context::discover(&repo, &home, false).unwrap();
+    let error = ctx
+        .with_suffix(&"m".repeat(context::CONTEXT_LIMIT))
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "instructions, skill names/locations and memory exceed 65536 bytes"
+    );
+    let diagnostic = context_budget(&error).unwrap();
+    assert_eq!(diagnostic.stage(), ContextStage::Memory);
+    let record = serde_json::to_value(diagnostic).unwrap();
+    assert_eq!(record["version"], 1);
+    assert_eq!(record["reason"], "context_budget");
+    assert_eq!(record["stage"], "memory");
+    assert_eq!(record["limit"], context::CONTEXT_LIMIT);
+    assert_eq!(record["catalog_compact"], true);
+    assert_eq!(record["suffix_bytes"], context::CONTEXT_LIMIT);
+    let instructions = record["instructions_bytes"].as_u64().unwrap() as usize;
+    let catalog = record["catalog_bytes"].as_u64().unwrap() as usize;
+    assert!(instructions > "PRIVATE-INSTRUCTIONS".len() && catalog > 0);
+    assert_eq!(diagnostic.over_bytes(), instructions + catalog);
+    let text = serde_json::to_string(diagnostic).unwrap();
+    for private in ["PRIVATE", "private-skill", "/home", "message"] {
+        assert!(!text.contains(private), "{private} leaked into {text}");
+    }
+    assert_eq!(record.as_object().unwrap().len(), 8);
+
+    // One byte over the limit is reported exactly.
+    put(&agents, "x");
+    for i in 0..97 {
+        fs::remove_dir_all(home.join(format!(".pi/agent/skills/skill-{i:03}"))).unwrap();
+    }
+    let overhead = context::discover(&repo, &home, false).unwrap().prompt.len() - 1;
+    put(&agents, &"x".repeat(context::CONTEXT_LIMIT - overhead));
+    let ctx = context::discover(&repo, &home, false).unwrap();
+    let error = ctx.with_suffix("x").unwrap_err();
+    let diagnostic = context_budget(&error).unwrap();
+    assert_eq!(diagnostic.over_bytes(), 1);
+    assert_eq!(
+        serde_json::to_value(diagnostic).unwrap()["catalog_compact"],
+        false
+    );
+
+    // Instructions alone.
+    put(&agents, &"x".repeat(context::CONTEXT_LIMIT + 1));
+    let Err(error) = context::discover(&repo, &home, false) else {
+        panic!("discovery must refuse")
+    };
+    assert_eq!(
+        error.to_string(),
+        "bootstrap/skills context exceeds 65536 bytes"
+    );
+    let diagnostic = context_budget(&error).unwrap();
+    assert_eq!(diagnostic.stage(), ContextStage::Instructions);
+    assert!(diagnostic.over_bytes() > 0);
+
+    // Instructions fit, but not even the names-and-locations catalog.
+    put(&agents, &"x".repeat(context::CONTEXT_LIMIT - 2000));
+    for i in 0..97 {
+        put(
+            &home.join(format!(".pi/agent/skills/skill-{i:03}/SKILL.md")),
+            &format!("---\nname: skill-{i:03}\ndescription: d\n---\nbody"),
+        );
+    }
+    let Err(error) = context::discover(&repo, &home, false) else {
+        panic!("discovery must refuse")
+    };
+    assert_eq!(
+        error.to_string(),
+        "instructions and skill names/locations exceed 65536 bytes"
+    );
+    let diagnostic = context_budget(&error).unwrap();
+    assert_eq!(diagnostic.stage(), ContextStage::Skills);
+    let record = serde_json::to_value(diagnostic).unwrap();
+    assert_eq!(record["catalog_compact"], true);
+    assert_eq!(record["suffix_bytes"], 0);
+    assert!(diagnostic.over_bytes() > 0);
+}

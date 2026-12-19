@@ -129,6 +129,23 @@ the combined system context (memory + caller `--system-context-file`) is
 validated against 65536 bytes. Memory OFF is byte-identical: `--memory` off
 never touches the context.
 
+`--memory-max-bytes` is a target, not a cap: the hot block keeps its 3000-byte
+floor and its first fact, so a block can exceed it. Memory is the only optional
+part of the combined context, so the block is fitted to the room the
+instructions, the smallest complete skill catalog and caller context leave
+(#258). A block that fits is injected unchanged. Otherwise the hot block is
+rebuilt under a hard cap — heading, warning and live-check lines included, no
+forced first fact, placeholder `(local hot memory omitted to fit the context
+budget)` — and when even the fixed parts do not fit the block is left out and
+the run continues. Either case emits a size-only stderr record on a
+successful run, and per-request refresh applies the same rule:
+
+```text
+DANSO_MEMORY={"action":"reduced","reason":"context_budget","room_bytes":9120,"version":1}
+```
+
+`action` is `reduced` or `omitted`; the record carries no path or memory text.
+
 ## Promotion (§7 follow-up)
 
 `danso memory promote --from private-<32 hex> --fact distill-<12 hex>` copies

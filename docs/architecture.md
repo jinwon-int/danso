@@ -493,9 +493,29 @@ When skill descriptions would exceed that combined budget, discovery falls back
 to a complete names-and-locations catalog with an explicit omission notice.
 Instructions, caller memory, skill files and stored memories are never truncated
 or changed by this fallback. Small catalogs retain their original descriptions.
-The same composition rule runs after native memory refresh; if instructions,
-all skill names/locations and memory still cannot fit, startup fails before
-journal creation or provider dispatch.
+Native memory (`--memory read`) is fitted to the room left after the
+instructions, the smallest complete catalog and caller context: its local-hot
+block is cut to a hard cap, or the block is left out, and the run continues
+with a `DANSO_MEMORY` record (#258, see `docs/memory.md`). The same rule runs
+after per-request memory refresh. If instructions, all skill names/locations
+and caller context still cannot fit, startup fails before journal creation or
+provider dispatch.
+
+Such a refusal also emits a size-only `DANSO_CONTEXT=<json>` record beside the
+unchanged three-field `DANSO_ERROR` record (#257), so a caller can name the
+cause without reproducing the run:
+
+```text
+DANSO_CONTEXT={"version":1,"reason":"context_budget","stage":"memory","limit":65536,"instructions_bytes":23411,"catalog_bytes":17562,"catalog_compact":true,"suffix_bytes":25921}
+```
+
+`stage` is `instructions` (discovered instruction files alone), `skills`
+(instructions plus the smallest complete catalog) or `memory` (that prefix plus
+native memory and explicit caller context, counted together in `suffix_bytes`).
+`catalog_bytes` is the smallest complete catalog form tried and
+`catalog_compact` says whether it was the names-and-locations form. The record
+carries no path, skill name or context text; the human-readable error line is
+unchanged.
 
 The snapshot is reference data in the run-local system context. It remains
 present after compaction and is reread on resume; it is not appended to user
