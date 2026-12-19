@@ -187,6 +187,27 @@ class Acceptance(unittest.TestCase):
             self.assertFalse((state / forbidden).exists(),
                              f'read mode must not write {forbidden}')
         self.assertEqual(self.journal_files(), [])
+        self.assertNotIn('DANSO_MEMORY=', result.stderr)
+
+    def test_memory_that_cannot_fit_is_left_out_instead_of_failing_the_run(self):
+        # #258: instructions leave almost no room; native memory is optional.
+        init = self.run_danso('memory', 'init')
+        self.assertEqual(init.returncode, 0, init.stderr)
+        agents = self.home / '.pi' / 'agent' / 'AGENTS.md'
+        agents.parent.mkdir(parents=True)
+        agents.write_text('i' * 64800)
+        result = self.run_task('task under a full context', '--memory', 'read')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('DANSO_ERROR=', result.stderr)
+        lines = [line for line in result.stderr.splitlines() if line.startswith('DANSO_MEMORY=')]
+        self.assertEqual(len(lines), 1)
+        record = json.loads(lines[0].split('=', 1)[1])
+        self.assertEqual(record, {'action': 'omitted', 'reason': 'context_budget',
+                                  'room_bytes': record['room_bytes'], 'version': 1})
+        self.assertLess(record['room_bytes'], 1000)
+        self.assertEqual(len(self.requests), 1)
+        self.assertNotIn('ccc-node:codex-memory:begin', self.requests[0]['_system_text'])
+        self.assertIn('i' * 1000, self.requests[0]['_system_text'])
 
     def test_run_commits_audit_and_resume_provenance(self):
         self.wiki_candidates = [{'title': '런북 갱신',

@@ -165,13 +165,23 @@ fn fact_line(record: &FactRecord) -> String {
 /// then query matches and newest-first fill, assembled with skip-then-fill
 /// into `budget` bytes. Facts needing review stay visible and marked;
 /// volatile facts add the single live-check guidance line.
+const HOT_HEADING: &str = "## Local hot memory (task-conditioned cache search)\n";
+/// Hot block placeholder when a hard cap leaves room for no fact line (#258).
+const HOT_OMITTED: &str = "(local hot memory omitted to fit the context budget)\n";
+/// Room reserved for the live-check line under a hard cap (4-digit count).
+const LIVE_CHECK_RESERVE: usize = "⟳ live-check 9999건 — 단정 전 실측\n".len();
+
+/// `hard_cap` bounds the whole block, heading included (#258): the first fact
+/// is no longer forced in and every line, including the warning and
+/// live-check lines, must fit. `None` keeps the §4.4 behaviour byte for byte.
 fn local_hot_block(
     route: &Route,
     query: Option<&str>,
     budget: usize,
     now: Timestamp,
+    hard_cap: Option<usize>,
 ) -> Result<String> {
-    let heading = "## Local hot memory (task-conditioned cache search)\n";
+    let heading = HOT_HEADING;
     let eligible = eligible_facts(route, now)?;
     if eligible.is_empty() {
         return Ok(format!("{heading}(local hot memory disabled or no hits)\n"));
@@ -189,10 +199,18 @@ fn local_hot_block(
         })
         .count();
     let mut lines: Vec<String> = Vec::new();
+    // Under a hard cap every line, the heading included, is paid for.
+    let mut hard_left = hard_cap.map(|cap| cap.saturating_sub(heading.len()));
     if needs_human + missing_reason > 0 {
-        lines.push(format!(
-            "- ⚠ 검토대기 {needs_human}건 · 근거 결측 결정 {missing_reason}건"
-        ));
+        let warning = format!("- ⚠ 검토대기 {needs_human}건 · 근거 결측 결정 {missing_reason}건");
+        match &mut hard_left {
+            Some(left) if warning.len() + 1 > *left => {}
+            Some(left) => {
+                *left -= warning.len() + 1;
+                lines.push(warning);
+            }
+            None => lines.push(warning),
+        }
     }
 
     // §4.4 item 2: every open constraint, newest first — never budget-dropped
@@ -244,19 +262,35 @@ fn local_hot_block(
     // §4.4 item 4: skip-then-fill. The first fact line is always kept.
     let mut remaining = budget;
     let mut included_volatile = 0usize;
+    let mut included_facts = 0usize;
     for (index, record) in candidates.iter().enumerate() {
         let line = fact_line(record);
         let cost = line.len() + 1;
-        if index == 0 || cost <= remaining {
-            if is_volatile(record) {
-                included_volatile += 1;
+        if let Some(left) = &mut hard_left {
+            let reserve = if is_volatile(record) && included_volatile == 0 {
+                LIVE_CHECK_RESERVE
+            } else {
+                0
+            };
+            if cost + reserve > (*left).min(remaining) {
+                continue;
             }
-            lines.push(line);
-            remaining = remaining.saturating_sub(cost);
+            *left -= cost + reserve;
+        } else if index != 0 && cost > remaining {
+            continue;
         }
+        if is_volatile(record) {
+            included_volatile += 1;
+        }
+        lines.push(line);
+        included_facts += 1;
+        remaining = remaining.saturating_sub(cost);
     }
     if included_volatile > 0 {
         lines.push(format!("⟳ live-check {included_volatile}건 — 단정 전 실측"));
+    }
+    if hard_cap.is_some() && included_facts == 0 {
+        return Ok(format!("{heading}{HOT_OMITTED}"));
     }
     if lines.len() == 1 && lines[0].starts_with("- ⚠") {
         return Ok(format!("{heading}(local hot memory disabled or no hits)\n"));
@@ -284,6 +318,15 @@ fn json_results_empty(query: &str) -> serde_json::Value {
 /// MEMORY+USER, working-state (with STALE warning), and the dynamic-budget
 /// local-hot block. Every source is independently fail-open.
 pub fn assemble(route: &Route, options: &SnapshotOptions) -> Result<String> {
+    assemble_capped(route, options, None)
+}
+
+/// [`assemble`] with an optional hard cap on the whole local-hot block (#258).
+fn assemble_capped(
+    route: &Route,
+    options: &SnapshotOptions,
+    hot_cap: Option<usize>,
+) -> Result<String> {
     let max_bytes = options.max_bytes.clamp(1, SNAPSHOT_MAX_BYTES_MAX);
     let mut body = format!(
         "# {} session memory (auto-injected: {})\n",
@@ -389,7 +432,7 @@ pub fn assemble(route: &Route, options: &SnapshotOptions) -> Result<String> {
     //    alloc = max(3000, max_bytes − 1000 − mem − (resume + working_state)).
     let used = body.len();
     let alloc = LOCAL_HOT_FLOOR.max(max_bytes.saturating_sub(BUDGET_SLACK + used));
-    let hot = local_hot_block(route, options.query, alloc, options.now)?;
+    let hot = local_hot_block(route, options.query, alloc, options.now, hot_cap)?;
     body.push_str(&hot);
 
     check_forgery(&body)?;
@@ -494,6 +537,25 @@ pub fn inject_into_context(
     if config.mode == super::MemoryMode::Off {
         return Ok(());
     }
+    let (route, query) = snapshot_source(config, prompt, cwd)?;
+    let options = SnapshotOptions {
+        event: "run",
+        query: query.as_deref(),
+        max_bytes: config.max_bytes,
+        stale_days: STALE_DAYS_DEFAULT,
+        now,
+    };
+    let block = memory_block(&route, &options)?;
+    ctx.push('\n');
+    ctx.push_str(&block);
+    Ok(())
+}
+
+fn snapshot_source(
+    config: &super::MemoryConfig,
+    prompt: &str,
+    cwd: &std::path::Path,
+) -> Result<(Route, Option<String>)> {
     let root = match config.root.clone() {
         Some(root) => root,
         None => super::MemoryConfig::default_root()?,
@@ -506,6 +568,38 @@ pub fn inject_into_context(
         Some(query) => Some(query.clone()),
         None => Some(auto_query(prompt, cwd)),
     };
+    Ok((route, query))
+}
+
+/// How [`inject_within`] fitted the native block into its room (#258).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryFit {
+    /// The unchanged §5.1 block fit (or memory is off).
+    Full,
+    /// The local-hot block was cut to a hard cap so the block fits.
+    Reduced,
+    /// Not even the block without hot facts fit; nothing was injected.
+    Omitted,
+}
+
+/// [`inject_into_context`] bounded by `room`: the pushed newline plus block
+/// never exceed it (#258). `--memory-max-bytes` is a target, not a cap (the
+/// hot block keeps a 3000-byte floor and always its first fact), so a block
+/// that does not fit is rebuilt with a hard cap on the hot block, and left
+/// out when even its fixed parts do not fit. Memory is optional; the
+/// instructions, skill catalog and caller context around it are not.
+pub fn inject_within(
+    ctx: &mut String,
+    config: &super::MemoryConfig,
+    prompt: &str,
+    cwd: &std::path::Path,
+    now: Timestamp,
+    room: usize,
+) -> Result<MemoryFit> {
+    if config.mode == super::MemoryMode::Off {
+        return Ok(MemoryFit::Full);
+    }
+    let (route, query) = snapshot_source(config, prompt, cwd)?;
     let options = SnapshotOptions {
         event: "run",
         query: query.as_deref(),
@@ -513,10 +607,28 @@ pub fn inject_into_context(
         stale_days: STALE_DAYS_DEFAULT,
         now,
     };
+    let fits = |block: &str| block.len() < room;
+    let push = |ctx: &mut String, block: &str| {
+        ctx.push('\n');
+        ctx.push_str(block);
+    };
     let block = memory_block(&route, &options)?;
-    ctx.push('\n');
-    ctx.push_str(&block);
-    Ok(())
+    if fits(&block) {
+        push(ctx, &block);
+        return Ok(MemoryFit::Full);
+    }
+    let floor_body = assemble_capped(&route, &options, Some(0))?;
+    let floor = render_managed_block(&floor_body, now)?;
+    if !fits(&floor) {
+        return Ok(MemoryFit::Omitted);
+    }
+    // The hot block is last; with a zero cap it holds no fact line.
+    let floor_hot = floor_body.len() - floor_body.rfind(HOT_HEADING).unwrap_or(floor_body.len());
+    let cap = floor_hot + (room - 1 - floor.len());
+    let block = render_managed_block(&assemble_capped(&route, &options, Some(cap))?, now)?;
+    // Sources are re-read per assembly; re-check instead of trusting the math.
+    push(ctx, if fits(&block) { &block } else { &floor });
+    Ok(MemoryFit::Reduced)
 }
 
 #[cfg(test)]
@@ -581,6 +693,103 @@ mod tests {
                 .unwrap();
         let payload: String = out.lines.concat();
         write(&route.facts_file(), &payload);
+    }
+
+    fn read_config(dir: &std::path::Path) -> MemoryConfig {
+        MemoryConfig {
+            mode: super::super::MemoryMode::Read,
+            root: Some(dir.to_path_buf()),
+            scope: "global".into(),
+            query: Some("fixture".into()),
+            max_bytes: SNAPSHOT_MAX_BYTES_DEFAULT,
+            ..MemoryConfig::default()
+        }
+    }
+
+    fn within(config: &MemoryConfig, room: usize) -> (String, MemoryFit) {
+        let mut ctx = String::new();
+        let now = facts::parse_timestamp("2026-09-08T12:00:00Z").unwrap();
+        let fit =
+            inject_within(&mut ctx, config, "p", std::path::Path::new("/"), now, room).unwrap();
+        (ctx, fit)
+    }
+
+    /// #258: a block that fits is injected byte for byte as before.
+    #[test]
+    fn inject_within_keeps_a_fitting_block_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let route = setup_route(dir.path());
+        write(
+            &route.memories_dir().join("MEMORY.md"),
+            "durable policy line.\n",
+        );
+        seed_facts(&route, 20, 260);
+        let config = read_config(dir.path());
+        let mut expected = String::new();
+        let now = facts::parse_timestamp("2026-09-08T12:00:00Z").unwrap();
+        inject_into_context(&mut expected, &config, "p", std::path::Path::new("/"), now).unwrap();
+        assert_eq!(
+            within(&config, crate::context::CONTEXT_LIMIT),
+            (expected.clone(), MemoryFit::Full)
+        );
+        assert_eq!(within(&config, expected.len()), (expected, MemoryFit::Full));
+        let off = MemoryConfig::default();
+        assert_eq!(within(&off, 0), (String::new(), MemoryFit::Full));
+    }
+
+    /// #258: below the full size the hot block is cut to a hard cap; below
+    /// the fixed parts the block is left out. The result never exceeds room.
+    #[test]
+    fn inject_within_never_exceeds_its_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let route = setup_route(dir.path());
+        write(
+            &route.memories_dir().join("MEMORY.md"),
+            "durable policy line.\n",
+        );
+        seed_facts(&route, 20, 260);
+        let config = read_config(dir.path());
+        let (full, _) = within(&config, crate::context::CONTEXT_LIMIT);
+        let mut seen_reduced = false;
+        let mut seen_omitted = false;
+        for room in (0..=full.len()).rev().step_by(37) {
+            let (ctx, fit) = within(&config, room);
+            assert!(ctx.len() <= room, "room {room}: {} bytes", ctx.len());
+            match fit {
+                MemoryFit::Full => assert_eq!(ctx, full),
+                MemoryFit::Reduced => {
+                    seen_reduced = true;
+                    assert!(ctx.starts_with('\n'));
+                    assert!(ctx.contains(MANAGED_BEGIN) && ctx.contains(MANAGED_END));
+                    assert!(ctx.contains("durable policy line."));
+                    assert!(ctx.contains(HOT_HEADING));
+                }
+                MemoryFit::Omitted => {
+                    seen_omitted = true;
+                    assert!(ctx.is_empty());
+                }
+            }
+        }
+        assert!(seen_reduced && seen_omitted);
+        // Just under the full size keeps every fixed part and most facts.
+        let (cut, fit) = within(&config, full.len() - 1);
+        assert_eq!(fit, MemoryFit::Reduced);
+        assert!(cut.len() < full.len() && cut.matches("- ").count() > 10);
+    }
+
+    /// #258: the hard cap drops the forced first fact the §4.4 rule keeps.
+    #[test]
+    fn hard_cap_does_not_force_the_first_fact() {
+        let dir = tempfile::tempdir().unwrap();
+        let route = setup_route(dir.path());
+        seed_facts(&route, 1, 3000);
+        let now = facts::parse_timestamp("2026-09-08T12:00:00Z").unwrap();
+        let forced = local_hot_block(&route, None, 100, now, None).unwrap();
+        assert!(forced.contains("f00"));
+        let capped = local_hot_block(&route, None, 100, now, Some(400)).unwrap();
+        assert_eq!(capped, format!("{HOT_HEADING}{HOT_OMITTED}"));
+        let roomy = local_hot_block(&route, None, 100_000, now, Some(100_000)).unwrap();
+        assert!(roomy.contains("f00"));
     }
 
     /// §5.1/#65 §2: the dynamic local-hot budget counts the working-state
@@ -742,6 +951,7 @@ mod tests {
             Some("보고서 한국어"),
             3000,
             facts::parse_timestamp("2026-09-08T12:00:00Z").unwrap(),
+            None,
         )
         .unwrap();
         assert!(
@@ -783,6 +993,7 @@ mod tests {
             Some("사실 항목 텍스트"),
             200,
             facts::parse_timestamp("2026-09-08T12:00:00Z").unwrap(),
+            None,
         )
         .unwrap();
         let fact_lines: Vec<&str> = body.lines().filter(|l| l.starts_with("- (")).collect();

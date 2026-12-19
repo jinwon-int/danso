@@ -493,9 +493,13 @@ When skill descriptions would exceed that combined budget, discovery falls back
 to a complete names-and-locations catalog with an explicit omission notice.
 Instructions, caller memory, skill files and stored memories are never truncated
 or changed by this fallback. Small catalogs retain their original descriptions.
-The same composition rule runs after native memory refresh; if instructions,
-all skill names/locations and memory still cannot fit, startup fails before
-journal creation or provider dispatch.
+Native memory (`--memory read`) is fitted to the room left after the
+instructions, the smallest complete catalog and caller context: its local-hot
+block is cut to a hard cap, or the block is left out, and the run continues
+with a `DANSO_MEMORY` record (#258, see `docs/memory.md`). The same rule runs
+after per-request memory refresh. If instructions, all skill names/locations
+and caller context still cannot fit, startup fails before journal creation or
+provider dispatch.
 
 Such a refusal also emits a size-only `DANSO_CONTEXT=<json>` record beside the
 unchanged three-field `DANSO_ERROR` record (#257), so a caller can name the

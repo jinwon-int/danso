@@ -102,6 +102,16 @@ impl ContextFiles {
         Ok(format!("{prefix}{suffix}"))
     }
 
+    /// Bytes of the smallest complete prefix [`Self::with_suffix`] can use:
+    /// the room left for memory and caller context is the limit minus this.
+    pub fn min_prefix_len(&self) -> usize {
+        self.compact_prompt
+            .as_ref()
+            .map_or(self.prompt.len(), |compact| {
+                compact.len().min(self.prompt.len())
+            })
+    }
+
     fn add(&mut self, text: &str) -> Result<()> {
         if self.prompt.len() + text.len() > CONTEXT_LIMIT {
             return Err(Error::new(ContextDiagnostic::new(
