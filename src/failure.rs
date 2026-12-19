@@ -327,6 +327,90 @@ pub fn report_task_recovery(diagnostic: &TaskRecoveryDiagnostic) {
     );
 }
 
+/// Composition step that exceeded the combined context budget (issue #257).
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextStage {
+    /// Discovered instruction files alone.
+    Instructions,
+    /// Instructions plus the smallest complete skill catalog.
+    Skills,
+    /// Instructions, catalog and run-local memory/caller context.
+    Memory,
+}
+
+/// Size-only record of a context-budget refusal, emitted separately from the
+/// strict DANSO_ERROR contract. No paths, skill names or context text.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct ContextDiagnostic {
+    version: u8,
+    reason: &'static str,
+    stage: ContextStage,
+    limit: usize,
+    instructions_bytes: usize,
+    catalog_bytes: usize,
+    catalog_compact: bool,
+    suffix_bytes: usize,
+    #[serde(skip)]
+    message: &'static str,
+}
+
+impl ContextDiagnostic {
+    /// `catalog_bytes` is the smallest complete catalog form the step tried;
+    /// `suffix_bytes` covers native memory plus explicit caller context.
+    pub(crate) fn new(
+        stage: ContextStage,
+        instructions_bytes: usize,
+        catalog_bytes: usize,
+        catalog_compact: bool,
+        suffix_bytes: usize,
+        message: &'static str,
+    ) -> Self {
+        Self {
+            version: 1,
+            reason: "context_budget",
+            stage,
+            limit: crate::context::CONTEXT_LIMIT,
+            instructions_bytes,
+            catalog_bytes,
+            catalog_compact,
+            suffix_bytes,
+            message,
+        }
+    }
+
+    pub fn stage(&self) -> ContextStage {
+        self.stage
+    }
+
+    /// Bytes beyond the limit for the measured parts.
+    pub fn over_bytes(&self) -> usize {
+        (self.instructions_bytes + self.catalog_bytes + self.suffix_bytes)
+            .saturating_sub(self.limit)
+    }
+}
+
+impl fmt::Display for ContextDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.message)
+    }
+}
+
+impl std::error::Error for ContextDiagnostic {}
+
+pub fn context_budget(error: &Error) -> Option<&ContextDiagnostic> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<ContextDiagnostic>())
+}
+
+pub fn report_context(diagnostic: &ContextDiagnostic) {
+    eprintln!(
+        "DANSO_CONTEXT={}",
+        serde_json::to_string(diagnostic).expect("fixed context diagnostic")
+    );
+}
+
 pub fn at(kind: Kind) -> impl FnOnce(Error) -> Error {
     move |error| {
         if category(&error).is_some() {

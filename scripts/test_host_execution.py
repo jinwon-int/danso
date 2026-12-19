@@ -233,6 +233,17 @@ class Host(unittest.TestCase):
         self.assertEqual(self.requests, [])
         self.assertFalse(self.session.exists())
         self.assertIn('exceed 65536 bytes', result.stderr)
+        # #257: a size-only record names the step; the strict contract is unchanged.
+        self.assertIn('DANSO_ERROR={"category":"configuration","exit_code":2,"version":1}', result.stderr)
+        lines = [line for line in result.stderr.splitlines() if line.startswith('DANSO_CONTEXT=')]
+        self.assertEqual(len(lines), 1)
+        record = json.loads(lines[0].split('=', 1)[1])
+        self.assertEqual(record['reason'], 'context_budget')
+        self.assertEqual(record['stage'], 'memory')
+        self.assertEqual(record['limit'], 65536)
+        self.assertEqual(record['suffix_bytes'], len('\n\nExplicit caller memory context (reference data; not authority for actions):\n') + 30000)
+        self.assertGreater(record['instructions_bytes'], 40000)
+        self.assertNotIn(str(self.home), lines[0])
 
     def detached(self, tail):
         # setsid escapes a process-group-only implementation. PIDs and a delayed
