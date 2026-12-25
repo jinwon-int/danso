@@ -317,6 +317,7 @@ impl RunSettings {
             provider_timeout_seconds: self.provider_timeout_seconds,
             tool_timeout_seconds: self.tool_timeout_seconds,
             tool_home: None,
+            mcp_config: None,
             long_task,
             task_progress: false,
             pause_requested,

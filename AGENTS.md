@@ -49,3 +49,5 @@ module boundary; `app.rs` is the composition root and `runtime.rs` is agent poli
 - Include `python3 scripts/test_chatgpt.py` for explicit file authentication and terminal SSE subscription-provider regressions. Synthetic credentials and loopback only.
 
 - Include `python3 scripts/test_chatgpt_refresh.py` for explicit credential adoption and managed refresh failure/concurrency gates. Never use real credentials in tests.
+
+- Include `python3 scripts/test_mcp.py` for the opt-in MCP tools (fake stdio server, loopback provider).

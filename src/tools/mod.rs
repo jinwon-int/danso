@@ -3,6 +3,7 @@
 mod bash;
 mod edit;
 mod files;
+pub mod mcp;
 mod read;
 mod runner;
 pub mod supervisor;
@@ -68,7 +69,8 @@ impl Registry {
 }
 
 /// The only production registration site, shared by parent advertisement and
-/// child dispatch. v0 deliberately keeps exactly four builtins enabled.
+/// child dispatch. v0 deliberately keeps exactly four builtins enabled; the
+/// MCP pair joins them only for a run given `--mcp-config` (issue #260).
 pub fn builtins() -> Registry {
     let mut registry = Registry::default();
     registry.register(read::ReadTool).expect("unique builtin");
@@ -78,7 +80,20 @@ pub fn builtins() -> Registry {
     registry
 }
 
-pub fn worker(call: Value) -> Result<()> {
+pub fn registry(mcp: Option<&mcp::Config>) -> Result<Registry> {
+    let mut registry = builtins();
+    if let Some(config) = mcp {
+        mcp::register(&mut registry, config)?;
+    }
+    Ok(registry)
+}
+
+pub fn worker(mut call: Value) -> Result<()> {
+    // Attached by the executor beside the model's call, never part of it.
+    let mcp = match call["mcp"].take() {
+        Value::Null => None,
+        config => Some(serde_json::from_value(config).context("invalid worker MCP config")?),
+    };
     let name = call["name"].as_str().context("missing tool name")?;
-    builtins().execute(name, &call["arguments"])
+    registry(mcp.as_ref())?.execute(name, &call["arguments"])
 }

@@ -78,6 +78,8 @@ pub struct RunConfig {
     /// Optional host-only HOME for child development tools. The native HOME
     /// remains the source for provider auth and context discovery.
     pub tool_home: Option<PathBuf>,
+    /// Private `mcpServers` file enabling the MCP tools (issue #260).
+    pub mcp_config: Option<PathBuf>,
     pub long_task: Option<runtime::LongTaskRun>,
     pub task_progress: bool,
     /// Process-local graceful-pause request, installed by the CLI signal
@@ -278,6 +280,18 @@ pub async fn run(args: &RunConfig, sink: &mut impl EventSink, usage: &mut Usage)
     let home = PathBuf::from(std::env::var_os("HOME").context("HOME is required")?);
     ensure!(home.is_absolute(), "HOME must be an absolute path");
     let tool_home = tools::resolve_tool_home(args.backend, args.tool_home.as_deref(), &home)?;
+    let mcp = args
+        .mcp_config
+        .as_deref()
+        .map(|path| {
+            ensure!(
+                args.backend.is_host(),
+                "--mcp-config is only supported with the host execution backend"
+            );
+            tools::mcp::Config::load(path, &cwd)
+        })
+        .transpose()
+        .map_err(at(Kind::Configuration))?;
     let session_path = if args.session.is_absolute() {
         args.session.clone()
     } else {
@@ -486,6 +500,7 @@ pub async fn run(args: &RunConfig, sink: &mut impl EventSink, usage: &mut Usage)
         backend: args.backend,
         home: tool_home,
         timeout: Duration::from_secs(args.tool_timeout_seconds),
+        mcp,
     };
     let mut session = session;
     // The harness records working state on compaction and at a finished run

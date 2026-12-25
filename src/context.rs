@@ -323,20 +323,26 @@ pub fn discover(cwd: &Path, home: &Path, trusted: bool) -> Result<ContextFiles> 
 /// descriptor: pathname checks alone allow symlink swaps before open. This does
 /// not grant tool read access or enable project instruction discovery.
 pub fn private_system_context(path: &Path, cwd: &Path) -> Result<String> {
+    private_file(path, cwd, "system context")
+}
+
+/// Read one owner-only (0600), bounded, symlink-free UTF-8 file that lives
+/// outside the workspace. `label` names the file in errors; contents never do.
+pub(crate) fn private_file(path: &Path, cwd: &Path, label: &str) -> Result<String> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
     use std::path::Component;
     ensure!(
         path.is_absolute() && !path.starts_with(cwd),
-        "system context must be absolute and outside workspace"
+        "{label} must be absolute and outside workspace"
     );
     let parts: Vec<_> = path.components().collect();
     ensure!(
         parts.len() > 1
             && parts[0] == Component::RootDir
             && parts[1..].iter().all(|p| matches!(p, Component::Normal(_))),
-        "invalid system context path"
+        "invalid {label} path"
     );
     let mut file = crate::memory::paths::open_root()?;
     for (i, part) in parts[1..].iter().enumerate() {
@@ -348,10 +354,10 @@ pub fn private_system_context(path: &Path, cwd: &Path) -> Result<String> {
             crate::memory::paths::intermediate_dir_flags()
         };
         let fd = unsafe { libc::openat(file.as_raw_fd(), name.as_ptr(), flags) };
-        ensure!(fd >= 0, "system context unavailable");
+        ensure!(fd >= 0, "{label} unavailable");
         file = unsafe { fs::File::from_raw_fd(fd) };
         if !final_part {
-            crate::memory::paths::require_real_dir(&file, "system context")?;
+            crate::memory::paths::require_real_dir(&file, label)?;
         }
     }
     let info = file.metadata()?;
@@ -361,13 +367,13 @@ pub fn private_system_context(path: &Path, cwd: &Path) -> Result<String> {
             && info.mode() & 0o777 == 0o600
             && info.nlink() == 1
             && info.len() <= 32768,
-        "system context requires an owner-only bounded regular file"
+        "{label} requires an owner-only bounded regular file"
     );
     let mut value = String::new();
     (&mut file)
         .take(32769)
         .read_to_string(&mut value)
-        .map_err(|_| anyhow::anyhow!("system context must be valid UTF-8"))?;
+        .map_err(|_| anyhow::anyhow!("{label} must be valid UTF-8"))?;
     let after = file.metadata()?;
     ensure!(
         info.len() == after.len()
@@ -375,11 +381,11 @@ pub fn private_system_context(path: &Path, cwd: &Path) -> Result<String> {
             && info.mtime_nsec() == after.mtime_nsec()
             && info.ctime() == after.ctime()
             && info.ctime_nsec() == after.ctime_nsec(),
-        "system context changed while reading"
+        "{label} changed while reading"
     );
     ensure!(
         !value.trim().is_empty() && value.len() <= 32768,
-        "invalid system context size"
+        "invalid {label} size"
     );
     Ok(value)
 }
