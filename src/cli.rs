@@ -182,6 +182,10 @@ pub struct Args {
     /// Host-only HOME for development tools. Provider/context HOME stays native HOME.
     #[arg(long)]
     pub tool_home: Option<PathBuf>,
+    /// Private (0600) JSON file of stdio MCP servers, outside the workspace.
+    /// Adds the mcp_describe and mcp_call tools; host backend only.
+    #[arg(long, value_name = "PATH")]
+    pub mcp_config: Option<PathBuf>,
     /// Opt in to the bounded long-task journal and cumulative budgets (up to six active hours).
     #[arg(long, conflicts_with = "task_status")]
     pub long_task: bool,
@@ -305,6 +309,7 @@ impl Args {
             provider_timeout_seconds: self.provider_timeout_seconds,
             tool_timeout_seconds,
             tool_home: self.tool_home.clone(),
+            mcp_config: self.mcp_config.clone(),
             long_task: long.then(|| danso::runtime::LongTaskRun {
                 limits: danso::long_task::Limits {
                     wall_seconds: timeout_seconds,

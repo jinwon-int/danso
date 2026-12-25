@@ -162,6 +162,7 @@ impl RunTemplate {
             provider_timeout_seconds: self.provider_timeout_seconds,
             tool_timeout_seconds: self.tool_timeout_seconds,
             tool_home: self.tool_home.clone(),
+            mcp_config: None,
             long_task: self.long_task.map(|limits| LongTaskRun {
                 limits: Limits {
                     wall_seconds: self.timeout_seconds,

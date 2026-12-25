@@ -114,6 +114,8 @@ pub struct Runner {
     pub backend: crate::app::Backend,
     pub home: PathBuf,
     pub timeout: Duration,
+    /// Servers behind the opt-in MCP tools; reaches a worker over stdin only.
+    pub mcp: Option<super::mcp::Config>,
 }
 
 impl Runner {
@@ -387,7 +389,9 @@ async fn bounded_output(mut reader: impl tokio::io::AsyncRead + Unpin) -> Result
 
 impl ToolExecutor for Runner {
     fn definitions(&self) -> Vec<ToolDefinition> {
-        let mut definitions = super::builtins().definitions();
+        let mut definitions = super::registry(self.mcp.as_ref())
+            .expect("unique tool names")
+            .definitions();
         if self.backend.is_host() {
             for definition in &mut definitions {
                 if definition.name == "bash" {
@@ -408,7 +412,14 @@ impl ToolExecutor for Runner {
         Ok(())
     }
     async fn execute(&self, call: &ToolCall) -> Result<ToolOutcome> {
-        let (output, is_error) = self.run(&serde_json::to_value(call)?).await?;
+        let mut input = serde_json::to_value(call)?;
+        if let Some(config) = &self.mcp
+            && [super::mcp::DESCRIBE, super::mcp::CALL].contains(&call.name.as_str())
+        {
+            let server = call.arguments["server"].as_str().unwrap_or_default();
+            input["mcp"] = serde_json::to_value(config.only(server))?;
+        }
+        let (output, is_error) = self.run(&input).await?;
         Ok(ToolOutcome { output, is_error })
     }
 }

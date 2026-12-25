@@ -96,3 +96,4 @@ jobs:
           python3 scripts/test_host_execution.py
           python3 scripts/test_chatgpt.py
           python3 scripts/test_chatgpt_refresh.py
+          python3 scripts/test_mcp.py

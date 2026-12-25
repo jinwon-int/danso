@@ -12,7 +12,7 @@ WORKER_TESTS = ('test_live_acceptance.Safety', 'test_live_acceptance.FailureRepo
 # `.github/workflows/ci.yml` runs exactly this set, so a suite added here
 # cannot silently stay out of CI (#154).
 HOST_SUITES = ('test_e2e.py', 'test_memory.py', 'test_compaction.py', 'test_providers.py',
-               'test_live_acceptance.py', 'test_dev_check.py', 'test_worker_checks.py', 'test_dev_check_host.py', 'test_ccc_node.py', 'test_progress.py', 'test_harness_eval.py', 'test_eval_case.py', 'test_eval_dispatch.py', 'test_host_execution.py', 'test_chatgpt.py', 'test_chatgpt_refresh.py')
+               'test_live_acceptance.py', 'test_dev_check.py', 'test_worker_checks.py', 'test_dev_check_host.py', 'test_ccc_node.py', 'test_progress.py', 'test_harness_eval.py', 'test_eval_case.py', 'test_eval_dispatch.py', 'test_host_execution.py', 'test_chatgpt.py', 'test_chatgpt_refresh.py', 'test_mcp.py')
 
 
 def commands(profile):

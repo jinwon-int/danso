@@ -35,6 +35,7 @@ flowchart TD
 | `provider/` | Provider validation, request/response translation, bounded transport | Tool execution or session mutations |
 | `tools/mod.rs` | One registry for definitions and worker dispatch | Agent-loop policy |
 | `tools/{read,bash,edit,write}.rs` | Each builtin's definition and implementation | Provider selection or session writes |
+| `tools/mcp/` | Opt-in `--mcp-config` file, one-shot stdio MCP client and its two tools (`docs/mcp.md`) | Process limits, retries or HTTP transports |
 | `tools/files.rs` | Shared file-write rules | Registry or runtime selection |
 | `tools/runner.rs`, `tools/supervisor.rs` | Selected execution backend, descendant lifecycle, environment clearing, resource/time/output limits | Tool implementation details |
 | `session.rs` | Pi v3 persistence, locking, linear history, recovery validation | Provider I/O or replaying effects |
@@ -266,6 +267,7 @@ python3 scripts/test_eval_dispatch.py
 python3 scripts/test_host_execution.py
 python3 scripts/test_chatgpt.py
 python3 scripts/test_chatgpt_refresh.py
+python3 scripts/test_mcp.py
 ```
 
 CI additionally re-runs the E2E suite against the release artifact
