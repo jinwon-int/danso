@@ -327,6 +327,103 @@ pub fn report_task_recovery(diagnostic: &TaskRecoveryDiagnostic) {
     );
 }
 
+/// Why the session journal could not be used (issue #262). Both cases share
+/// the `session` category of DANSO_ERROR; this names which one it was.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionReason {
+    /// The journal is full, or too full to continue safely.
+    SessionCapacity,
+    /// Another process holds the journal lock.
+    SessionInUse,
+}
+
+/// Where the journal was refused.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionStage {
+    Open,
+    /// Before the turn's request was recorded: no model request, no tool.
+    TurnStart,
+    /// Between model requests: every executed tool is settled.
+    NextRequest,
+    /// A model response was not recorded, and none of its tools ran.
+    Response,
+    /// The store refused one record at its hard limit.
+    Append,
+}
+
+/// Size-only record of a session refusal, emitted separately from the strict
+/// DANSO_ERROR contract. No journal path, session id or record content.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct SessionDiagnostic {
+    version: u8,
+    reason: SessionReason,
+    stage: SessionStage,
+    journal_bytes: Option<u64>,
+    limit: Option<u64>,
+}
+
+impl SessionDiagnostic {
+    pub fn reason(&self) -> SessionReason {
+        self.reason
+    }
+
+    pub fn stage(&self) -> SessionStage {
+        self.stage
+    }
+}
+
+impl fmt::Display for SessionDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match (self.reason, self.stage) {
+            (SessionReason::SessionInUse, _) => "session is already in use",
+            (_, SessionStage::Open) => "session exceeds 16 MiB import budget",
+            (_, SessionStage::Append) => {
+                "session reached 16 MiB journal budget; original records retained"
+            }
+            _ => {
+                "session journal is too close to its 16 MiB budget to continue; original records retained. Start a new session with a different --session path"
+            }
+        })
+    }
+}
+
+impl std::error::Error for SessionDiagnostic {}
+
+pub fn session_capacity(stage: SessionStage, size: crate::contracts::JournalSize) -> Error {
+    Error::new(SessionDiagnostic {
+        version: 1,
+        reason: SessionReason::SessionCapacity,
+        stage,
+        journal_bytes: Some(size.bytes),
+        limit: Some(size.limit),
+    })
+}
+
+pub fn session_in_use() -> Error {
+    Error::new(SessionDiagnostic {
+        version: 1,
+        reason: SessionReason::SessionInUse,
+        stage: SessionStage::Open,
+        journal_bytes: None,
+        limit: None,
+    })
+}
+
+pub fn session(error: &Error) -> Option<&SessionDiagnostic> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<SessionDiagnostic>())
+}
+
+pub fn report_session(diagnostic: &SessionDiagnostic) {
+    eprintln!(
+        "DANSO_SESSION={}",
+        serde_json::to_string(diagnostic).expect("fixed session diagnostic")
+    );
+}
+
 /// Composition step that exceeded the combined context budget (issue #257).
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

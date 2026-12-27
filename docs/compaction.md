@@ -130,8 +130,10 @@ checkpoint; there is no automatic ACK, tool replay or journal repair. A bounded 
   none carries prompt, tool output or summary text.
 - The journal retains a 16 MiB capacity/import limit; compaction reduces model
   context, not disk usage. An append exceeding capacity stops before writing.
-  If a tool has already executed but its result cannot be saved, unresolved-call
-  recovery still applies. Imported journals are forced to mode 0600 under lock.
+  The loop stops earlier, at a settled boundary, so an executed tool keeps room
+  for its result and `settled` record (#262, see
+  [session journal capacity](v0.md#session-journal-capacity)). If a result still
+  cannot be saved, for example on a full disk, unresolved-call recovery applies. Imported journals are forced to mode 0600 under lock.
 
 ## Validation
 

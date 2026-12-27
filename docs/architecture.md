@@ -29,6 +29,7 @@ flowchart TD
 | `main.rs`, `cli.rs` | CLI parsing, signal cancellation/graceful pause, run wall timeout, process exits | Agent policy or provider requests |
 | `app.rs` | Validating configuration, resolving paths/env, choosing real adapters | Model response conversion or tool dispatch |
 | `contracts.rs` | Tool definitions/calls/results, operation states, storage/executor/output interfaces | HTTP formats, clap, subprocesses |
+| `capacity.rs` | Journal room reserves checked before a turn, a model request, a response and a tool call (#262) | Journal writes, the hard limit itself, or caller policy |
 | `compaction.rs` | Bounded text-only checkpoint summarization and schema validation | Journal writes or tool execution |
 | `runtime.rs` | History, turn budget, duplicate-call gate, durable operation order | Environment lookup, HTTP, shell spawning, output formatting |
 | `long_task.rs` | Opt-in cumulative budgets, safe stage ledger, resume/repetition policy | CLI parsing, environment lookup, filesystem access, provider requests |
@@ -170,7 +171,8 @@ The loop checks recovery and executor preflight before calling a provider.
 For each returned batch it validates all call IDs before any side effect.
 For each tool it asks `admit`, persists `started`, executes (or records the
 refusal), persists the result, then persists `settled`. A failed journal
-write prevents execution. An `Ask` verdict without an approval route is a
+write prevents execution. A call whose largest possible result might not fit in
+the journal is recorded as not executed, like a refusal (#262). An `Ask` verdict without an approval route is a
 refusal, never an implicit allow.
 
 Embedders drive the same loop through `danso-runtime`: the in-process runner

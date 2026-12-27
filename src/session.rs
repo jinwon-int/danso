@@ -1,5 +1,9 @@
 //! Pi JSONL is interchange; custom operation records gate execution on recovery.
-use crate::contracts::SessionStore;
+use crate::{
+    capacity::JOURNAL_LIMIT,
+    contracts::{JournalSize, SessionStore},
+    failure::{SessionStage, session_capacity, session_in_use},
+};
 use anyhow::{Context, Result, bail, ensure};
 use danso_ops::clock::Rfc3339;
 use fs2::FileExt;
@@ -73,6 +77,9 @@ impl crate::contracts::SessionStore for Session {
     ) -> Result<()> {
         self.operation(id, state.as_str())
     }
+    fn journal_size(&self) -> Result<Option<JournalSize>> {
+        Ok(Some(size_of(&self.file)?))
+    }
     fn long_task_records(&self) -> Result<Vec<Value>> {
         Ok(self
             .entries
@@ -90,6 +97,26 @@ impl crate::contracts::SessionStore for Session {
             "data":data
         }))
     }
+}
+
+fn size_of(file: &File) -> Result<JournalSize> {
+    Ok(JournalSize {
+        bytes: file.metadata()?.len(),
+        limit: JOURNAL_LIMIT,
+    })
+}
+
+fn ensure_importable(bytes: u64) -> Result<()> {
+    if bytes > JOURNAL_LIMIT {
+        return Err(session_capacity(
+            SessionStage::Open,
+            JournalSize {
+                bytes,
+                limit: JOURNAL_LIMIT,
+            },
+        ));
+    }
+    Ok(())
 }
 
 impl Session {
@@ -117,16 +144,10 @@ impl Session {
                 "session permissions are too broad"
             );
         }
-        ensure!(
-            metadata.len() <= 16 * 1024 * 1024,
-            "session exceeds 16 MiB import budget"
-        );
+        ensure_importable(metadata.len())?;
         let mut data = Vec::new();
-        file.take(16 * 1024 * 1024 + 1).read_to_end(&mut data)?;
-        ensure!(
-            data.len() <= 16 * 1024 * 1024,
-            "session exceeds 16 MiB import budget"
-        );
+        file.take(JOURNAL_LIMIT + 1).read_to_end(&mut data)?;
+        ensure_importable(data.len() as u64)?;
         let data = String::from_utf8(data).context("session is not UTF-8")?;
         ensure!(
             data.ends_with('\n'),
@@ -148,18 +169,20 @@ impl Session {
             options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         let mut file = options.open(path).context("open session")?;
-        file.try_lock_exclusive()
-            .context("session is already in use")?;
+        file.try_lock_exclusive().map_err(|error| {
+            if error.kind() == fs2::lock_contended_error().kind() {
+                session_in_use()
+            } else {
+                anyhow::Error::new(error).context("lock session")
+            }
+        })?;
         ensure!(file.metadata()?.is_file(), "session must be a regular file");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
-        ensure!(
-            file.metadata()?.len() <= 16 * 1024 * 1024,
-            "session exceeds 16 MiB import budget"
-        );
+        ensure_importable(file.metadata()?.len())?;
         let mut data = String::new();
         file.read_to_string(&mut data)?;
         // Never guess whether a torn record described an executed side effect.
@@ -219,10 +242,10 @@ impl Session {
     fn persist(&mut self, entry: Value) -> Result<Value> {
         let mut bytes = serde_json::to_vec(&entry)?;
         bytes.push(b'\n');
-        ensure!(
-            self.file.metadata()?.len() + bytes.len() as u64 <= 16 * 1024 * 1024,
-            "session reached 16 MiB journal budget; original records retained"
-        );
+        let size = size_of(&self.file)?;
+        if size.room() < bytes.len() as u64 {
+            return Err(session_capacity(SessionStage::Append, size));
+        }
         self.file.write_all(&bytes)?;
         self.file.sync_all()?;
         self.entries.push(entry.clone());
