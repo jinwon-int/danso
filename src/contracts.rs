@@ -37,6 +37,19 @@ impl OperationState {
     }
 }
 
+/// How full a size-limited session journal is. Sizes only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JournalSize {
+    pub bytes: u64,
+    pub limit: u64,
+}
+
+impl JournalSize {
+    pub fn room(self) -> u64 {
+        self.limit.saturating_sub(self.bytes)
+    }
+}
+
 /// Persistence operations required by the loop. Implementations must make
 /// successful appends durable before returning and exclude concurrent writers.
 pub trait SessionStore {
@@ -53,6 +66,11 @@ pub trait SessionStore {
     }
     fn append_message(&mut self, message: Value) -> Result<Value>;
     fn record_operation(&mut self, id: &str, state: OperationState) -> Result<()>;
+    /// Current size and limit, or `None` when the store has no size limit.
+    /// The loop stops at a settled boundary while there is still room (#262).
+    fn journal_size(&self) -> Result<Option<JournalSize>> {
+        Ok(None)
+    }
     /// Long-task metadata is append-only and body-free. Stores that do not
     /// support the opt-in mode keep the default refusal behavior.
     fn long_task_records(&self) -> Result<Vec<Value>> {

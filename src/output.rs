@@ -236,6 +236,36 @@ pub fn timing_record(usage: &Usage) -> String {
     )
 }
 
+/// Size-only journal record for the caller (issue #262), emitted after every
+/// run whose session journal exists, whether the run succeeded or not. The
+/// extra line for people appears only once the warning threshold is passed.
+pub fn report_journal(path: &std::path::Path) {
+    // Session::open refuses symlinks, so a link is never this run's journal.
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if !metadata.is_file() {
+        return;
+    }
+    let bytes = metadata.len();
+    if bytes >= crate::capacity::WARN_AT {
+        eprintln!(
+            "session journal is at {}% of its 16 MiB limit; start a new session before it fills up",
+            bytes * 100 / crate::capacity::JOURNAL_LIMIT
+        );
+    }
+    eprintln!("DANSO_JOURNAL={}", journal_record(bytes));
+}
+
+fn journal_record(bytes: u64) -> String {
+    format!(
+        "{{\"version\":1,\"bytes\":{bytes},\"limit\":{},\"warn_at\":{},\"warning\":{}}}",
+        crate::capacity::JOURNAL_LIMIT,
+        crate::capacity::WARN_AT,
+        bytes >= crate::capacity::WARN_AT,
+    )
+}
+
 /// One `DANSO_TIMING=` line at run end (issue #98 e); the record itself is
 /// pinned by tests via `timing_record`.
 pub fn report_timing(usage: &Usage) {
@@ -253,6 +283,15 @@ mod tests {
             serde_json::json!({"type":"danso_request","version":1,
                 "sequence":2,"remaining":46,"elapsed_ms":1234})
         );
+    }
+
+    #[test]
+    fn journal_record_warns_from_the_threshold_on() {
+        assert_eq!(
+            journal_record(crate::capacity::WARN_AT - 1),
+            "{\"version\":1,\"bytes\":12582911,\"limit\":16777216,\"warn_at\":12582912,\"warning\":false}"
+        );
+        assert!(journal_record(crate::capacity::WARN_AT).ends_with("\"warning\":true}"));
     }
 
     #[test]

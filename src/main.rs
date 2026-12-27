@@ -5,7 +5,7 @@ use cli::Args;
 use danso::{
     app,
     failure::{self, Kind},
-    output::{PrintSink, ProgressSink, report_budget, report_timing, report_usage},
+    output::{PrintSink, ProgressSink, report_budget, report_journal, report_timing, report_usage},
     tools,
     usage::Usage,
 };
@@ -819,6 +819,9 @@ fn main() {
                         if let Some(diagnostic) = failure::context_budget(&e) {
                             failure::report_context(diagnostic);
                         }
+                        if let Some(diagnostic) = failure::session(&e) {
+                            failure::report_session(diagnostic);
+                        }
                         if let Some(diagnostic) = e.chain().find_map(|cause| cause.downcast_ref::<danso::provider::http_diagnostic::HttpDiagnostic>()) {
                             eprintln!("DANSO_HTTP={}", serde_json::to_string(diagnostic).expect("fixed diagnostic"));
                             eprintln!("DANSO_HTTP_LIMITS={}", serde_json::to_string(&diagnostic.limits).expect("fixed diagnostic"));
@@ -834,6 +837,7 @@ fn main() {
         }
         code
     });
+    report_journal(&config.session);
     report_usage(&usage);
     report_budget(&config, &usage);
     report_timing(&usage);

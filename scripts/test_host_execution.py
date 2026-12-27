@@ -245,6 +245,27 @@ class Host(unittest.TestCase):
         self.assertGreater(record['instructions_bytes'], 40000)
         self.assertNotIn(str(self.home), lines[0])
 
+    def test_journal_size_is_reported_and_warned_about_on_success(self):
+        # #262: every run names its journal size; only a filling one warns.
+        for padding, warning in ((0, False), (12 * 1024 * 1024, True)):
+            with self.subTest(warning=warning):
+                self.session.unlink(missing_ok=True)
+                self.session.write_text(
+                    json.dumps({'type': 'session', 'version': 3, 'id': 's', 'timestamp': '2026-12-27T00:00:00Z',
+                                'cwd': str(self.repo)}) + '\n'
+                    + json.dumps({'type': 'custom', 'customType': 'test.padding', 'id': 'p', 'parentId': None,
+                                  'timestamp': '2026-12-27T00:00:00Z', 'data': 'x' * padding}) + '\n')
+                self.final()
+                result = self.run_cli()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                lines = [line for line in result.stderr.splitlines() if line.startswith('DANSO_JOURNAL=')]
+                self.assertEqual(len(lines), 1)
+                self.assertEqual(json.loads(lines[0].split('=', 1)[1]), {
+                    'version': 1, 'bytes': self.session.stat().st_size, 'limit': 16777216,
+                    'warn_at': 12582912, 'warning': warning})
+                self.assertEqual('start a new session before' in result.stderr, warning)
+                self.assertNotIn('DANSO_SESSION=', result.stderr)
+
     def detached(self, tail):
         # setsid escapes a process-group-only implementation. PIDs and a delayed
         # marker prove termination and actual reaping, not merely closed pipes.

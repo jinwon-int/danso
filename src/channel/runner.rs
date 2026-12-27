@@ -212,7 +212,7 @@ impl InProcessRunner {
             options.custom_flags(libc::O_NOFOLLOW);
         }
         let file = options.open(journal)?;
-        ensure!(file.metadata()?.len() <= 16 * 1024 * 1024);
+        ensure!(file.metadata()?.len() <= crate::capacity::JOURNAL_LIMIT);
         let mut reader = BufReader::new(file);
         let mut line = String::new();
         let mut total_bytes = 0_u64;
@@ -227,7 +227,7 @@ impl InProcessRunner {
             total_bytes = total_bytes
                 .checked_add(read as u64)
                 .with_context(|| format!("{} session journal size overflow", self.label))?;
-            ensure!(total_bytes <= 16 * 1024 * 1024);
+            ensure!(total_bytes <= crate::capacity::JOURNAL_LIMIT);
             let entry: JournalTimestamp<'_> = serde_json::from_str(&line)?;
             let Some(raw) = entry.timestamp else {
                 continue;

@@ -561,6 +561,9 @@ pub async fn run(
     {
         return Err(long_ledger.recovery_error());
     }
+    // #262: a journal without room for a turn stops here, before preflight,
+    // any model request and any tool.
+    crate::capacity::require_turn(session, input.prompt).map_err(at(Kind::Session))?;
     let task_started = Instant::now();
     let task_base_elapsed_ms = long_ledger.elapsed_ms;
     let mut ids = session.tool_call_ids().map_err(at(Kind::Session))?;
@@ -693,6 +696,10 @@ pub async fn run(
                 )));
             }
         }
+        // Every executed tool is settled here, so a journal that filled up
+        // during the turn stops without uncertain work (#262). A long task
+        // keeps its last settled state.
+        crate::capacity::require_request(session).map_err(at(Kind::Session))?;
         let final_phase = budget_final_phase(
             input.long_task.is_some(),
             &long_ledger,
@@ -977,6 +984,13 @@ pub async fn run(
         for call in &calls {
             ensure!(ids.insert(call.id.clone()), "duplicate tool call id");
         }
+        if let Err(error) = crate::capacity::require_response(session, &message, &calls) {
+            if input.long_task.is_some() {
+                fail_pending_action(&mut long_ledger, session, "runtime")
+                    .map_err(at(Kind::Session))?;
+            }
+            return Err(at(Kind::Session)(error));
+        }
         sink.emit(Event::Message(
             &journal_timed(usage, session, |s| s.append_message(message.clone()))
                 .map_err(at(Kind::Session))?,
@@ -1054,16 +1068,26 @@ pub async fn run(
             return Ok(());
         }
         let mut batch = Vec::new();
-        for call in calls {
+        for (index, call) in calls.iter().enumerate() {
             // Policy admission precedes the durable `started` marker: a
             // refused call never reaches the executor, and a crash between
             // the marker and the refusal cannot leave an uncertain effect.
-            let refusal = match executor.admit(&call) {
-                crate::contracts::Verdict::Allow => None,
-                crate::contracts::Verdict::Deny { reason } => Some(reason),
-                crate::contracts::Verdict::Ask => {
-                    Some("approval required but no approval route is available".to_string())
+            // The same holds for a call whose result might not fit (#262).
+            let refusal = if crate::capacity::fits_call(session, call, &calls[index + 1..])
+                .map_err(at(Kind::Session))?
+            {
+                match executor.admit(call) {
+                    crate::contracts::Verdict::Allow => None,
+                    crate::contracts::Verdict::Deny { reason } => {
+                        Some(format!("tool call refused by policy: {reason}"))
+                    }
+                    crate::contracts::Verdict::Ask => Some(
+                        "tool call refused by policy: approval required but no approval route is available"
+                            .to_string(),
+                    ),
                 }
+            } else {
+                Some(crate::capacity::NO_ROOM_FOR_CALL.to_string())
             };
             journal_timed(usage, session, |s| {
                 s.record_operation(&call.id, OperationState::Started)
@@ -1073,11 +1097,11 @@ pub async fn run(
                 .map_err(at(Kind::Output))?;
             let tool_started = Instant::now();
             let outcome = match refusal {
-                Some(reason) => crate::contracts::ToolOutcome {
-                    output: format!("tool call refused by policy: {reason}"),
+                Some(output) => crate::contracts::ToolOutcome {
+                    output,
                     is_error: true,
                 },
-                None => match executor.execute(&call).await {
+                None => match executor.execute(call).await {
                     Ok(result) => result,
                     Err(e) => crate::contracts::ToolOutcome {
                         output: e.to_string(),
